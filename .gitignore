@@ -1,0 +1,33 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.cache/
+.env
+.env.*
+*.log
+
+# Local inference outputs and runtime state
+data/
+runs/*
+!runs/*.md
+!runs/*/*.md
+
+# Model checkpoints and generated binary assets
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.npz
+*.npy
+*.glb
+*.obj
+*.ply
+
+# Local editor and OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

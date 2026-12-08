@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai4d.local/schemas/motion-intent.schema.json",
+  "title": "AI4D Motion Intent Candidate",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "intent_id", "source", "intent", "validation", "approval", "execution"],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "intent_id": { "type": "string", "minLength": 1 },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["structure_file", "structure_sha256", "model_fingerprint", "structure_revision", "correction_candidate_ids"],
+      "properties": {
+        "structure_file": { "type": "string", "minLength": 1 },
+        "structure_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "model_fingerprint": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "structure_revision": { "type": "string", "enum": ["official", "human_corrected"] },
+        "correction_candidate_ids": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "generator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "provider", "model", "prompt_version"],
+      "properties": {
+        "kind": { "enum": ["human", "model", "deterministic_tool"] },
+        "provider": { "type": ["string", "null"] },
+        "model": { "type": ["string", "null"] },
+        "prompt_version": { "type": ["string", "null"] }
+      }
+    },
+    "intent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "name", "phase", "time_basis", "coordination", "unresolved_questions"],
+      "properties": {
+        "kind": { "enum": ["single_hinge_oscillation"] },
+        "name": { "type": "string", "minLength": 1 },
+        "phase": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["start", "end", "unit"],
+          "properties": {
+            "start": { "type": "number" },
+            "end": { "type": "number" },
+            "unit": { "const": "rad" }
+          }
+        },
+        "time_basis": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["period_s", "frequency_hz", "source", "assumptions"],
+          "properties": {
+            "period_s": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+            "frequency_hz": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+            "source": { "enum": ["user_specified", "model_suggested", "unspecified"] },
+            "assumptions": { "type": "array", "items": { "type": "string" } }
+          },
+          "oneOf": [
+            { "properties": { "period_s": { "type": "number" }, "frequency_hz": { "type": "null" } } },
+            { "properties": { "period_s": { "type": "null" }, "frequency_hz": { "type": "number" } } },
+            { "properties": { "period_s": { "type": "null" }, "frequency_hz": { "type": "null" } } }
+          ]
+        },
+        "coordination": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["joint_id", "phase_offset_rad", "amplitude_scale", "positions_rad", "source", "uncertainty"],
+            "properties": {
+              "joint_id": { "type": "string", "minLength": 1 },
+              "phase_offset_rad": { "type": "number" },
+              "amplitude_scale": { "type": "number", "minimum": 0 },
+              "positions_rad": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "number" }
+              },
+              "source": { "enum": ["user_specified", "model_suggested", "single_joint_default"] },
+              "uncertainty": { "type": "string" }
+            }
+          }
+        },
+        "unresolved_questions": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "validation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "checks", "errors", "physical_validation"],
+      "properties": {
+        "status": { "enum": ["not_run", "passed", "failed", "inconclusive"] },
+        "checks": { "type": "array", "items": { "type": "string" } },
+        "errors": { "type": "array", "items": { "type": "string" } },
+        "physical_validation": { "const": "not_established" }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reviewer", "reviewed_at", "notes"],
+      "properties": {
+        "status": { "enum": ["candidate", "accepted", "rejected", "superseded"] },
+        "reviewer": { "type": ["string", "null"] },
+        "reviewed_at": { "type": ["string", "null"], "format": "date-time" },
+        "notes": { "type": "string" }
+      }
+    },
+    "execution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["device_ready", "device_command_generated"],
+      "properties": {
+        "device_ready": { "const": false },
+        "device_command_generated": { "const": false }
+      }
+    }
+  }
+}

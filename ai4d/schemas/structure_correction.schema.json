@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai4d.local/schemas/structure-correction.schema.json",
+  "title": "AI4D Structure Correction Candidate",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "candidate_id", "source", "target", "proposals", "validation", "approval"],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "candidate_id": { "type": "string", "minLength": 1 },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["structure_file", "structure_sha256", "model_fingerprint", "official_raw_output_dir"],
+      "properties": {
+        "structure_file": { "type": "string", "minLength": 1 },
+        "structure_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "model_fingerprint": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "official_raw_output_dir": { "type": "string", "minLength": 1 }
+      }
+    },
+    "generator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "provider", "model", "prompt_version"],
+      "properties": {
+        "kind": { "enum": ["human", "model", "deterministic_tool"] },
+        "provider": { "type": ["string", "null"] },
+        "model": { "type": ["string", "null"] },
+        "prompt_version": { "type": ["string", "null"] }
+      }
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["joint_id", "official_joint_snapshot_sha256"],
+      "properties": {
+        "joint_id": { "type": "string", "minLength": 1 },
+        "official_joint_snapshot_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+      }
+    },
+    "proposals": {
+      "type": "array",
+      "description": "Empty when visual evidence does not support a defensible correction. A proposal may use proposed_value null only to explicitly mark a field as unresolved; such a candidate is not applicable.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["field", "official_value", "proposed_value", "unit", "evidence", "rationale", "uncertainty"],
+        "properties": {
+          "field": { "enum": ["axis", "origin_mm", "range_rad", "parent_part", "child_part", "type"] },
+          "official_value": {},
+          "proposed_value": {},
+          "unit": { "type": ["string", "null"] },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "reference", "details"],
+              "properties": {
+                "kind": { "enum": ["mesh_geometry", "segmentation", "official_prediction", "user_instruction", "external_reference"] },
+                "reference": { "type": "string", "minLength": 1 },
+                "details": { "type": "string" }
+              }
+            }
+          },
+          "rationale": { "type": "string", "minLength": 1 },
+          "uncertainty": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "validation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "checks", "errors"],
+      "properties": {
+        "status": { "enum": ["not_run", "passed", "failed", "inconclusive"] },
+        "checks": { "type": "array", "items": { "type": "string" } },
+        "errors": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reviewer", "reviewed_at", "notes"],
+      "properties": {
+        "status": { "enum": ["candidate", "accepted", "rejected", "superseded"] },
+        "reviewer": { "type": ["string", "null"] },
+        "reviewed_at": { "type": ["string", "null"], "format": "date-time" },
+        "notes": { "type": "string" }
+      }
+    },
+    "derived_structure": {
+      "type": ["object", "null"],
+      "description": "Created only after explicit human acceptance; never overwrite official raw prediction."
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "approval": { "properties": { "status": { "const": "accepted" } }, "required": ["status"] } } },
+      "then": { "required": ["derived_structure"] }
+    }
+  ]
+}
