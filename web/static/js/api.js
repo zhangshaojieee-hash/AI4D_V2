@@ -1,0 +1,2 @@
+export async function api(path, options={}){const response=await fetch(path,{...options,headers:{'Content-Type':'application/json',...(options.headers||{})}});const data=await response.json();if(!response.ok||data.ok===false){const error=new Error(data.error||data.errors?.map(item=>item.message).join('；')||`请求失败（HTTP ${response.status}）`);error.payload=data;throw error}return data}
+export const post=(path,payload,options={})=>api(path,{...options,method:'POST',body:JSON.stringify(payload)});

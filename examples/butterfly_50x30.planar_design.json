@@ -1,0 +1,79 @@
+{
+  "schema_version": "1.0",
+  "mode": "planar_biomimetic_2_5d",
+  "design_id": "butterfly_50x30",
+  "semantic": {
+    "name": "振翅蝴蝶 50×30",
+    "description": "左右对称的扁平化振翅蝴蝶，薄铰链连接加厚磁驱双翼。",
+    "symmetry": "mirror_x"
+  },
+  "print_constraints": {
+    "footprint_mm": [50, 30],
+    "layer_height_mm": 0.3,
+    "nozzle_mm": 0.6,
+    "min_wall_mm": 0.6,
+    "min_overlap_mm": 0.2,
+    "bed_center_xy_mm": [250, 250]
+  },
+  "actuation_modes": [
+    {
+      "mode_id": "flap_z",
+      "external_field_axis": [0, 0, 1],
+      "field_type": "alternating_uniform",
+      "field_strength_mt": 30,
+      "expected_motion": "双翼绕柔性铰链上下振动"
+    }
+  ],
+  "regions": [
+    {
+      "id": "body",
+      "role": "fixed_base",
+      "extruder": "T1",
+      "z_base_mm": 0,
+      "thickness_mm": 1.2,
+      "geometry_2d": {"type": "rounded_rect", "center_mm": [0, 0], "size_mm": [3, 18], "radius_mm": 1.2},
+      "magnetization": {"constraint_mode": "z_axis_only", "polarity": 0, "intensity": 0, "pulse_ms": 0}
+    },
+    {
+      "id": "head",
+      "role": "fixed_base",
+      "extruder": "T1",
+      "z_base_mm": 0,
+      "thickness_mm": 1.2,
+      "geometry_2d": {"type": "ellipse", "center_mm": [0, 10], "radii_mm": [2, 2]},
+      "magnetization": {"constraint_mode": "z_axis_only", "polarity": 0, "intensity": 0, "pulse_ms": 0}
+    },
+    {
+      "id": "hinge_left",
+      "role": "flexure_hinge",
+      "extruder": "T0",
+      "mirror_x": true,
+      "mirror_polarity_mode": "same",
+      "z_base_mm": 0,
+      "thickness_mm": 0.6,
+      "geometry_2d": {"type": "rounded_rect", "center_mm": [2.4, 4], "size_mm": [2.4, 6], "radius_mm": 0.6},
+      "magnetization": {"constraint_mode": "z_axis_only", "polarity": 1, "intensity": 0.7, "pulse_ms": 60}
+    },
+    {
+      "id": "wing_left",
+      "role": "actuated_segment",
+      "extruder": "T0",
+      "mirror_x": true,
+      "mirror_polarity_mode": "same",
+      "z_base_mm": 0,
+      "thickness_mm": 0.9,
+      "geometry_2d": {"type": "polygon", "points_mm": [[3, 5], [8, 13], [20, 15], [18, 10], [8, 3]]},
+      "magnetization": {"constraint_mode": "z_axis_only", "polarity": 1, "intensity": 0.85, "pulse_ms": 80}
+    },
+    {
+      "id": "tail",
+      "role": "passive_frame",
+      "extruder": "T1",
+      "z_base_mm": 0,
+      "thickness_mm": 1.2,
+      "geometry_2d": {"type": "polygon", "points_mm": [[-1.2, -7], [0, -13], [1.2, -7]]},
+      "magnetization": {"constraint_mode": "z_axis_only", "polarity": 0, "intensity": 0, "pulse_ms": 0}
+    }
+  ],
+  "safety_limits": {"max_intensity": 0.9, "max_pulse_ms": 100, "max_duty_cycle": 0.2}
+}

@@ -3,8 +3,11 @@ from __future__ import annotations
 import json
 import os
 import base64
+import cgi
 import hashlib
+import hmac
 import ipaddress
+import math
 import shutil
 import subprocess
 import sys
@@ -19,14 +22,26 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from ai4d.adapters.particulate import ParticulateOutputAdapter
 from ai4d.motion_intent import SCHEMA_FILES, validate_motion_ranges
+from ai4d.planar_compiler import PlanarValidationError, compile_planar_design
+from ai4d import planar_generator
+from ai4d.user_settings import USER_SETTINGS_PATH, read_user_settings
 from ai4d.review import CHECK_KEYS, save_review
+from ai4d.slicer import SliceProfile, SlicerNotFoundError, slice_stl_to_gcode
+from ai4d.gcode_injector import SafetyLimitExceededError, inject_magnetization
 
 ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = ROOT.parent
 STATIC = ROOT / "static"
 MOONRAKER_URL = os.environ.get("MOONRAKER_URL", "").rstrip("/")
 DEVICE_CONTROL_ENABLED = os.environ.get("AI4D_ENABLE_DEVICE_CONTROL", "0") == "1"
+FLUIDD_URL = os.environ.get("FLUIDD_URL", "").rstrip("/")
+MOONRAKER_CONFIG_FILE = Path(os.environ.get("AI4D_MOONRAKER_CONFIG", str(Path.home() / ".config" / "ai4d" / "moonraker.json"))).expanduser()
+MOONRAKER_CONFIG_LOCK = threading.RLock()
+MAGNET_MAX_DURATION_MS = 1000
 MODEL_CONFIG: dict[str, str] = {"base_url": "", "model": "", "api_key": ""}
 MODEL_CONFIG_LOCK = threading.Lock()
+USER_SETTINGS_FILE = USER_SETTINGS_PATH
+USER_SETTINGS_LOCK = threading.RLock()
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_INFERENCE_VISION_IMAGES = 8
 MAX_MODEL_IMAGES = 12
@@ -48,6 +63,8 @@ CORRECTION_PYTHON = Path(os.environ.get("AI4D_CORRECTION_PYTHON", "/home/duojie/
 CORRECTION_ENGINE = ROOT.parent / "vendor" / "infer-result-fixer" / "scripts" / "fixer_main.py"
 WEB_SERVER: Any = None
 WEB_RESTART_REQUESTED = False
+PLANAR_GENERATION_TASKS: dict[str, dict[str, Any]] = {}
+PLANAR_GENERATION_LOCK = threading.RLock()
 
 REVIEW_PROMPTS = {
     "parts_correct": "核查部件语义与标签是否对应输入模型；列出无法确认的部件，不要改写官方原始预测。",
@@ -154,6 +171,11 @@ def _load_correction_jobs() -> None:
             manifest_path = CORRECTION_ROOT / job_id / "manifest.json"
             if manifest_path.is_file():
                 try:
+                    asset_path.resolve().relative_to(review_root)
+                    manifest_path.resolve().relative_to(review_root)
+                    expected_render_id = hashlib.sha256((str((run_dir / "structure.json").resolve()) + _file_sha256(run_dir / "structure.json").removeprefix("sha256:")).encode("utf-8")).hexdigest()[:24]
+                    if parts[3] != expected_render_id:
+                        raise ValueError("资产 ID 不是当前 Structure 的只读 render revision")
                     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                     record.update(state=manifest.get("state", "failed"), manifest=str(manifest_path), artifacts=manifest.get("artifacts", {}), completed_at=manifest.get("completed_at"))
                     if record["state"] not in {"candidate_ready", "needs_manual_review", "stale", "accepted", "rejected"}:
@@ -509,12 +531,197 @@ def read_json(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
     return value
 
 
+def _planar_asset_dir(job_id: str) -> Path | None:
+    if not job_id or Path(job_id).name != job_id or not __import__("re").fullmatch(r"[A-Za-z0-9_-]{1,80}", job_id):
+        return None
+    runs_root = (PROJECT_ROOT / "runs").resolve()
+    asset_dir = (runs_root / job_id).resolve()
+    try:
+        asset_dir.relative_to(runs_root)
+    except ValueError:
+        return None
+    if not (asset_dir / "planar_design.json").is_file() or not (asset_dir / "preview_regions.json").is_file():
+        return None
+    return asset_dir
+
+
+def _planar_assets() -> list[dict[str, Any]]:
+    assets = []
+    for design_path in (PROJECT_ROOT / "runs").glob("*/planar_design.json"):
+        asset_dir = design_path.parent
+        try:
+            design = json.loads(design_path.read_text(encoding="utf-8"))
+            preview = json.loads((asset_dir / "preview_regions.json").read_text(encoding="utf-8"))
+            if not (asset_dir / "thumbnail.svg").is_file() or not any(asset_dir.glob("part_*.stl")):
+                continue
+            created = __import__("datetime").datetime.fromtimestamp(design_path.stat().st_mtime).astimezone().isoformat()
+            slice_record_path = asset_dir / "slice_inject.json"
+            slice_record = json.loads(slice_record_path.read_text(encoding="utf-8")) if slice_record_path.is_file() else None
+            assets.append({"job_id": asset_dir.name, "name": design["semantic"]["name"], "footprint_mm": design["print_constraints"]["footprint_mm"], "region_count": len(preview.get("regions", [])), "created_at": created, "thumbnail_url": f"/api/planar/assets/{asset_dir.name}/thumbnail", "status": "sliced" if slice_record else "compiled", "slice_inject": slice_record})
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return sorted(assets, key=lambda item: item["created_at"], reverse=True)
+
+
 def moonraker_get(path: str) -> Any:
-    if not MOONRAKER_URL:
+    base_url = _moonraker_base_url()
+    if not base_url:
         raise RuntimeError("MOONRAKER_URL 未配置")
-    request = urllib.request.Request(f"{MOONRAKER_URL}{path}", method="GET")
+    request = urllib.request.Request(f"{base_url}{path}", method="GET")
     with urllib.request.urlopen(request, timeout=8) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+def _moonraker_config() -> dict[str, str]:
+    with MOONRAKER_CONFIG_LOCK:
+        try:
+            saved = json.loads(MOONRAKER_CONFIG_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+        return {
+            "url": str(saved.get("url") or MOONRAKER_URL).rstrip("/"),
+            "fluidd_url": str(saved.get("fluidd_url") or FLUIDD_URL).rstrip("/"),
+        }
+
+
+def _user_settings() -> dict[str, Any]:
+    with USER_SETTINGS_LOCK:
+        saved = read_user_settings(USER_SETTINGS_FILE)
+    llm = saved.get("llm") if isinstance(saved.get("llm"), dict) else {}
+    moonraker = saved.get("moonraker") if isinstance(saved.get("moonraker"), dict) else {}
+    with MODEL_CONFIG_LOCK:
+        fallback_llm = dict(MODEL_CONFIG)
+    try:
+        legacy_moon = json.loads(MOONRAKER_CONFIG_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        legacy_moon = {}
+    return {
+        "llm": {
+            "api_url": str(llm.get("api_url") or os.environ.get("AI4D_VISION_BASE_URL", os.environ.get("OPENAI_BASE_URL", "")) or fallback_llm.get("base_url", "")),
+            "model_name": str(llm.get("model_name") or os.environ.get("AI4D_VISION_MODEL", "") or fallback_llm.get("model", "")),
+            "api_key": str(llm.get("api_key") or os.environ.get("AI4D_VISION_API_KEY", os.environ.get("OPENAI_API_KEY", os.environ.get("GEMINI_API_KEY", ""))) or fallback_llm.get("api_key", "")),
+        },
+        "moonraker": {
+            "moonraker_url": str(moonraker.get("moonraker_url") or legacy_moon.get("url") or MOONRAKER_URL),
+            "fluidd_url": str(moonraker.get("fluidd_url") or legacy_moon.get("fluidd_url") or FLUIDD_URL),
+        },
+    }
+
+
+def _save_user_settings(settings: dict[str, Any]) -> None:
+    USER_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = USER_SETTINGS_FILE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(USER_SETTINGS_FILE)
+    with MODEL_CONFIG_LOCK:
+        MODEL_CONFIG.update({"base_url": settings["llm"]["api_url"], "model": settings["llm"]["model_name"], "api_key": settings["llm"]["api_key"]})
+    with MOONRAKER_CONFIG_LOCK:
+        MOONRAKER_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temp_moon = MOONRAKER_CONFIG_FILE.with_suffix(".tmp")
+        temp_moon.write_text(json.dumps({"url": settings["moonraker"]["moonraker_url"], "fluidd_url": settings["moonraker"]["fluidd_url"]}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temp_moon.replace(MOONRAKER_CONFIG_FILE)
+
+
+def _run_planar_generation(task_id: str, payload: dict[str, Any], image_base64: str | None) -> None:
+    def update(stage: str, percent: int, message: str) -> None:
+        with PLANAR_GENERATION_LOCK:
+            task = PLANAR_GENERATION_TASKS.get(task_id)
+            if task:
+                task.update({"stage": stage, "percent": percent, "message": message, "updated_at": __import__("time").time()})
+
+    try:
+        update("connecting", 15, "连接模型并生成 2.5D 结构")
+        constraints = payload.get("constraints") if isinstance(payload.get("constraints"), dict) else {}
+        with MODEL_CONFIG_LOCK:
+            model_config = dict(MODEL_CONFIG)
+        def model_caller(messages: list[dict[str, Any]]) -> str:
+            response = _model_request("chat/completions", payload={"model": model_config["model"], "temperature": 0.2, "response_format": {"type": "json_object"}, "messages": messages})
+            choices = response.get("choices", []) if isinstance(response, dict) else []
+            if not choices:
+                raise RuntimeError("模型 API 未返回候选结果")
+            content = choices[0].get("message", {}).get("content", "")
+            if not isinstance(content, str) or not content.strip():
+                raise RuntimeError("模型 API 返回空响应")
+            return content
+        def generator_progress(stage: str, attempt: int, _maximum: int) -> None:
+            if stage == "repairing":
+                update("repairing", 75, f"自动修复第 {attempt} 次")
+            elif stage == "validating":
+                if attempt == 1:
+                    update("validating", 55, "校验物理约束与连通性")
+        generated = planar_generator.generate_planar_design(str(payload.get("prompt", "")), image_base64, constraints, model_caller=model_caller, progress_callback=generator_progress, structure_style=str(payload.get("structure_style", "auto")))
+        if generated.status != "success" or not generated.design:
+            with PLANAR_GENERATION_LOCK:
+                PLANAR_GENERATION_TASKS[task_id].update({"status": "failed", "percent": 100, "stage": "failed", "message": "需要手动修复设计", "result": {"ok": False, **generated.to_dict()}})
+            return
+        for key in ("footprint_mm", "layer_height_mm", "nozzle_mm"):
+            if key in constraints:
+                generated.design["print_constraints"][key] = constraints[key]
+        from ai4d.planar_compiler import validate_planar_design
+        constrained_report = validate_planar_design(generated.design)
+        if not constrained_report.valid:
+            with PLANAR_GENERATION_LOCK:
+                PLANAR_GENERATION_TASKS[task_id].update({"status": "failed", "percent": 100, "stage": "failed", "message": "物理约束校验未通过", "result": {"ok": False, "status": "needs_manual_fix", "design": generated.design, "errors": [issue.__dict__ for issue in constrained_report.errors]}})
+            return
+        update("compiling", 90, "编译水密 STL 与缩略图")
+        job_id = uuid.uuid4().hex
+        result = compile_planar_design(generated.design, PROJECT_ROOT / "runs" / job_id)
+        response = {"ok": True, "status": "success", "design": generated.design, "generation": generated.to_dict(), **result.to_dict(), "thumbnail_url": f"/api/planar/assets/{job_id}/thumbnail"}
+        with PLANAR_GENERATION_LOCK:
+            PLANAR_GENERATION_TASKS[task_id].update({"status": "completed", "stage": "completed", "percent": 100, "message": "完成", "result": response})
+    except Exception as exc:
+        with PLANAR_GENERATION_LOCK:
+            task = PLANAR_GENERATION_TASKS.get(task_id)
+            if task:
+                task.update({"status": "failed", "stage": "failed", "percent": 100, "message": str(exc), "result": {"ok": False, "status": "needs_manual_fix", "error": str(exc), "errors": [{"code": "generation_error", "message": str(exc), "path": "", "regions": []}]}})
+
+
+def _moonraker_base_url() -> str:
+    return _moonraker_config()["url"]
+
+
+def _validate_http_url(value: Any, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} 必须是 HTTP(S) URL")
+    parsed = urlparse(value.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
+        raise ValueError(f"{label} 必须是有效的 HTTP(S) URL，不能包含凭据")
+    return value.strip().rstrip("/")
+
+
+def _moonraker_request(path: str, payload: dict[str, Any] | None = None, *, timeout: float = 8) -> Any:
+    base_url = _moonraker_base_url()
+    if not base_url:
+        raise RuntimeError("Moonraker URL 未配置")
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(
+        f"{base_url}{path}", data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST" if body is not None else "GET",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read(1024 * 1024)
+    return json.loads(raw.decode("utf-8")) if raw else {}
+
+
+def _send_klipper_script(script: str) -> Any:
+    return _moonraker_request("/printer/gcode/script", {"script": script})
+
+
+def _moonraker_status() -> dict[str, Any]:
+    response = moonraker_get("/printer/objects/query?webhooks&print_stats&virtual_sdcard&extruder&heater_bed")
+    status = response.get("result", {}).get("status", {}) if isinstance(response, dict) else {}
+    print_stats = status.get("print_stats", {})
+    virtual_sd = status.get("virtual_sdcard", {})
+    return {
+        "online": True,
+        "temperatures": {"extruder": status.get("extruder", {}), "heater_bed": status.get("heater_bed", {})},
+        "progress": virtual_sd.get("progress"),
+        "print_state": print_stats.get("state", "standby"),
+        "filename": print_stats.get("filename", ""),
+        "webhooks": status.get("webhooks", {}),
+        "device_control_enabled": DEVICE_CONTROL_ENABLED,
+    }
 
 
 def _chat_completions_url(base_url: str) -> str:
@@ -531,6 +738,8 @@ def _chat_completions_url(base_url: str) -> str:
 def _model_request(path: str, *, payload: dict[str, Any] | None = None) -> Any:
     with MODEL_CONFIG_LOCK:
         config = dict(MODEL_CONFIG)
+    saved = _user_settings()["llm"]
+    config = {"base_url": saved["api_url"] or config["base_url"], "model": saved["model_name"] or config["model"], "api_key": saved["api_key"] or config["api_key"]}
     if not config["base_url"] or not config["model"] or not config["api_key"]:
         raise RuntimeError("请先在设置中填写 API URL、模型名称和 API Key")
     if path == "chat/completions":
@@ -551,7 +760,7 @@ def _model_request(path: str, *, payload: dict[str, Any] | None = None) -> Any:
     try:
         proxy_handler = urllib.request.ProxyHandler()
         opener = urllib.request.build_opener(proxy_handler)
-        with opener.open(request, timeout=45) as response:
+        with opener.open(request, timeout=180) as response:
             raw = response.read(MAX_MODEL_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
         detail = exc.read(2048).decode("utf-8", errors="replace")
@@ -565,6 +774,8 @@ def _model_request(path: str, *, payload: dict[str, Any] | None = None) -> Any:
 
 
 def _load_schema(kind: str) -> dict[str, Any]:
+    if kind == "vision_feedback":
+        return json.loads((ROOT / "ai4d" / "schemas" / "vision_feedback.schema.json").read_text(encoding="utf-8"))
     path = SCHEMA_FILES[kind]
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -668,6 +879,162 @@ def _collect_inference_vision_images(structure_path: Path, output_dir: Path) -> 
     return result
 
 
+def _rendered_six_view_dir(structure_path: Path, structure: dict[str, Any], structure_sha256: str, output_dir: Path) -> Path:
+    review_root = output_dir / "revisions" / "vision-review"
+    review_root.mkdir(parents=True, exist_ok=True)
+    run_token = hashlib.sha256((str(structure_path.resolve()) + _file_sha256(structure_path).removeprefix("sha256:")).encode("utf-8")).hexdigest()[:24]
+    review_dir = (review_root / run_token).resolve()
+    review_dir.relative_to(review_root.resolve())
+    if structure.get("coordinate_system", {}).get("unit") != "mm":
+        raise ValueError("六视图轴线叠加目前要求 Structure.coordinate_system.unit 为 mm")
+    parts_glb = output_dir / "mesh_parts_with_axes.glb"
+    input_mesh = output_dir / "input_mesh_original.glb"
+    if not input_mesh.is_file():
+        metadata = json.loads((output_dir / "metadata.json").read_text(encoding="utf-8"))
+        input_value = str(metadata.get("input_path", "")).strip()
+        if not input_value:
+            raise FileNotFoundError("运行目录缺少 input_mesh_original.glb 和 metadata.input_path")
+        raw_input = Path(input_value).expanduser().resolve()
+        if raw_input.is_file():
+            allowed_roots = [OUTPUT_ROOT.resolve(), (_OFFICIAL_ROOT / "input").resolve(), (_OFFICIAL_ROOT / "uploads").resolve()]
+            allowed = False
+            for root in allowed_roots:
+                try:
+                    raw_input.relative_to(root)
+                    allowed = True
+                    break
+                except ValueError:
+                    continue
+            if not allowed:
+                raise ValueError("metadata.input_path 不在官方 run 或 Instruct-Particulate 上传目录内，拒绝读取外部文件")
+            input_mesh = raw_input
+        else:
+            raise FileNotFoundError("运行目录缺少 input_mesh_original.glb，metadata.input_path 也不可访问；请将原始 GLB 放入运行隔离目录后重试")
+    if input_mesh.suffix.lower() != ".glb":
+        raise ValueError("六视图坐标和单位绑定目前仅支持 GLB 输入模型")
+    input_mesh_outside = False
+    for path, label in ((input_mesh, "原始输入网格"), (parts_glb, "预测部件和轴线 GLB")):
+        if not path.is_file():
+            raise FileNotFoundError(f"缺少{label}：{path}")
+        resolved = path.resolve()
+        try:
+            resolved.relative_to(output_dir.resolve())
+        except ValueError:
+            if resolved != input_mesh.resolve():
+                raise ValueError(f"{label}必须位于官方输出目录内")
+            input_mesh_outside = True
+            expected = str(structure.get("input", {}).get("model_fingerprint", ""))
+            normalized_expected = expected.removeprefix("sha256:")
+            if len(normalized_expected) != 64 or _file_sha256(resolved).removeprefix("sha256:") != normalized_expected:
+                raise ValueError("原始网格指纹与 Structure 不一致")
+    expected_fingerprint = str(structure.get("input", {}).get("model_fingerprint", "")).removeprefix("sha256:")
+    if len(expected_fingerprint) != 64 or _file_sha256(input_mesh).removeprefix("sha256:") != expected_fingerprint:
+        raise ValueError("运行目录原始输入网格与 Structure.model_fingerprint 不匹配")
+    manifest_path = review_dir / "manifest.json"
+    existing_views = [(review_dir / f"view_{name}.png").is_file() for name in ("front", "back", "left", "right", "top", "bottom")]
+    if any(existing_views) and not all(existing_views):
+        raise ValueError("六视图 revision 不完整；请清理不完整 revision 后重试")
+    if all(existing_views):
+        if not manifest_path.is_file():
+            raise ValueError("六视图文件已存在但缺少 manifest，不能验证其来源；请清理该 revision 后重试")
+        rendered_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if rendered_manifest.get("source_structure_sha256") != structure_sha256.removeprefix("sha256:") or rendered_manifest.get("source_mesh_sha256") != expected_fingerprint:
+            raise ValueError("六视图清单与当前 Structure 或输入网格哈希不匹配")
+        if any((review_dir / f"view_{name}.png").stat().st_size == 0 for name in ("front", "back", "left", "right", "top", "bottom")):
+            raise ValueError("六视图 revision 含空图像；请清理不完整 revision 后重试")
+    views = [review_dir / f"view_{name}.png" for name in ("front", "back", "left", "right", "top", "bottom")]
+    if not all(path.is_file() and path.stat().st_size > 0 for path in views):
+        from ai4d.blender_six_view import render_six_views
+
+        render_structure = dict(structure)
+        render_structure["source_structure_sha256"] = structure_sha256.removeprefix("sha256:")
+        run_metadata = json.loads((output_dir / "metadata.json").read_text(encoding="utf-8"))
+        render_structure["mesh_orientation"] = run_metadata.get("mesh_orientation", {})
+        if input_mesh_outside:
+            render_structure["input_mesh_path"] = str(input_mesh.resolve())
+        render_six_views(input_mesh=input_mesh, parts_glb=parts_glb, structure=render_structure, output_dir=review_dir, blender_binary=os.environ.get("BLENDER_BIN"), source_mesh_sha256=expected_fingerprint)
+    return review_dir
+
+
+def _validate_vision_feedback(feedback: Any, structure: dict[str, Any]) -> list[str]:
+    errors = _validate_candidate_data(feedback, "vision_feedback")
+    if errors:
+        return errors
+    part_ids = {str(part.get("id")) for part in structure.get("parts", [])}
+    link_ids = {int(part.get("official_link_id")) for part in structure.get("parts", []) if part.get("official_link_id") is not None}
+    joint_ids = {str(joint.get("id")) for joint in structure.get("joints", [])}
+    for index, finding in enumerate(feedback.get("findings", [])):
+        for part_id in finding.get("part_ids", []):
+            if part_id not in part_ids:
+                errors.append(f"findings/{index}/part_ids: 未知 part ID {part_id}")
+        joint_id = finding.get("joint_id")
+        if joint_id is not None and joint_id not in joint_ids:
+            errors.append(f"findings/{index}/joint_id: 未知 joint ID {joint_id}")
+        prompt = finding.get("point_prompt")
+        if prompt is not None:
+            if prompt.get("link_id") not in link_ids:
+                errors.append(f"findings/{index}/point_prompt/link_id: 不存在的 official link ID")
+            for field in ("point_mm", "normal_model"):
+                vector = prompt.get(field)
+                if not isinstance(vector, list) or len(vector) != 3 or any(not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(float(value)) for value in vector):
+                    errors.append(f"findings/{index}/point_prompt/{field}: 必须是三个有限数字")
+            normal = prompt.get("normal_model")
+            if isinstance(normal, list) and len(normal) == 3 and all(isinstance(value, (int, float)) and math.isfinite(float(value)) for value in normal):
+                if math.sqrt(sum(float(value) ** 2 for value in normal)) < 1e-8:
+                    errors.append(f"findings/{index}/point_prompt/normal: 法向量不能为零")
+    return errors
+
+
+def _prompt_package(structure: dict[str, Any], feedback: dict[str, Any], selected_indices: list[int]) -> dict[str, Any]:
+    parts = structure.get("parts", [])
+    part_by_id = {str(part.get("id")): part for part in parts}
+    tree = {
+        "links": [
+            {"link_id": int(part.get("official_link_id", index)), "name": str(part.get("label") or part.get("id") or f"link_{index}")}
+            for index, part in enumerate(parts)
+        ],
+        "joints": [
+            {
+                "id": str(joint.get("id")),
+                "parent_link_id": int(part_by_id[str(joint.get("parent_part"))].get("official_link_id", 0)),
+                "child_link_id": int(part_by_id[str(joint.get("child_part"))].get("official_link_id", 0)),
+                "type": str(joint.get("type", "revolute")),
+                "axis": joint.get("axis"),
+                "origin_mm": joint.get("origin_mm"),
+            }
+            for joint in structure.get("joints", [])
+            if str(joint.get("parent_part")) in part_by_id and str(joint.get("child_part")) in part_by_id
+        ],
+    }
+    findings = feedback.get("findings", [])
+    chosen = [findings[index] for index in selected_indices if 0 <= index < len(findings)]
+    prompts: dict[int, dict[str, Any]] = {}
+    for finding in chosen:
+        item = finding.get("point_prompt")
+        if item is None:
+            continue
+        link_id = int(item["link_id"])
+        point = [float(v) for v in item.get("point_mm", [])]
+        normal = [float(v) for v in item.get("normal", [])]
+        norm = sum(value * value for value in normal) ** 0.5
+        if norm <= 1e-8:
+            continue
+        prompts[link_id] = {"link_id": link_id, "point_model_mm": [round(v, 6) for v in point], "normal_model": [round(v / norm, 6) for v in normal], "requires_input_mesh_frame_confirmation": True}
+    input_unit = str((structure.get("coordinate_system") or {}).get("unit") or (structure.get("input") or {}).get("unit") or "unknown").lower()
+    return {
+        "schema_version": "1.1",
+        "source_model_fingerprint": structure.get("input", {}).get("model_fingerprint"),
+        "coordinate_system": structure.get("coordinate_system"),
+        "point_prompt_frame_status": "model_local_mm_pending_official_ui_contract_verification",
+        "kinematic_tree": tree,
+        "point_prompt_proposals": [prompts[key] for key in sorted(prompts)],
+        "point_prompt_coordinate_note": f"Manual points remain in Structure model-local mm ({input_unit}); conversion to the raw GLB frame is disabled pending verification of the official UI point-prompt contract.",
+        "selected_findings": chosen,
+        "instruct_particulate_notes": "仅使用已经人工确认的反馈构造下一轮输入；语义意见需转为明确的 link/joint/点提示后再重跑。官方原始输出保持不变。",
+        "manual_review_required": True,
+    }
+
+
 def _pin_candidate_metadata(
     candidate: dict[str, Any],
     kind: str,
@@ -738,6 +1105,12 @@ def _json_sha256(value: Any) -> str:
 
 def _safe_structure_context(structure_path_value: str) -> tuple[Path, dict[str, Any], str, Path]:
     structure_path, structure, structure_sha256 = _read_structure(structure_path_value)
+    if structure_path.name != "structure.json":
+        raise ValueError("视觉审核只接受官方原始 structure.json")
+    try:
+        structure_path.relative_to(OUTPUT_ROOT)
+    except ValueError as exc:
+        raise ValueError("Structure 文件不在配置的官方输出根目录内") from exc
     output_dir = Path(str(structure.get("source", {}).get("raw_output_dir", ""))).expanduser().resolve()
     try:
         output_dir.relative_to(OUTPUT_ROOT)
@@ -1006,8 +1379,99 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/api/health":
+        request_path = urlparse(self.path).path
+        if request_path in {"/legacy", "/legacy/"}:
+            return self.serve_static("legacy.html")
+        if request_path in {"/", "/index.html"}:
+            return self.serve_static("index.html")
+        if request_path.startswith("/api/"):
+            return self.serve_get_api(request_path)
+        return self.serve_static()
+
+    def serve_get_api(self, request_path: str) -> None:
+        generation_match = __import__("re").fullmatch(r"/api/planar/generate/([A-Fa-f0-9-]{8,80})", request_path)
+        if generation_match:
+            with PLANAR_GENERATION_LOCK:
+                task = dict(PLANAR_GENERATION_TASKS.get(generation_match.group(1), {}))
+            if not task:
+                return json_response(self, {"ok": False, "error": "未找到生成任务"}, 404)
+            return json_response(self, {"ok": True, **task})
+        if request_path == "/api/settings":
+            settings = _user_settings()
+            settings["llm"]["api_key_configured"] = bool(settings["llm"]["api_key"])
+            settings["llm"]["api_key"] = ""
+            return json_response(self, {"ok": True, "settings": settings})
+        if request_path == "/api/health":
             return json_response(self, {"ok": True, "moonraker_configured": bool(MOONRAKER_URL), "device_control_enabled": DEVICE_CONTROL_ENABLED})
+        if request_path == "/api/planar/presets":
+            examples_root = PROJECT_ROOT / "examples"
+            presets = []
+            for preset_path in sorted(examples_root.glob("*.planar_design.json")):
+                try:
+                    content = json.loads(preset_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                presets.append({"id": preset_path.stem.removesuffix(".planar_design"), "filename": preset_path.name, "design": content})
+            return json_response(self, {"ok": True, "presets": presets})
+        if request_path == "/api/planar/assets":
+            return json_response(self, {"ok": True, "assets": _planar_assets()})
+        download_match = __import__("re").fullmatch(r"/api/planar/download/([A-Za-z0-9_-]+)", request_path)
+        if download_match:
+            asset_dir = _planar_asset_dir(download_match.group(1))
+            gcode_path = asset_dir / "magnetized.gcode" if asset_dir else None
+            if not gcode_path or not gcode_path.is_file():
+                return json_response(self, {"ok": False, "error": "未找到已通过安全校验的 G-code"}, 404)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/x-gcode; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{download_match.group(1)}.gcode"')
+            self.send_header("Content-Length", str(gcode_path.stat().st_size))
+            self.end_headers()
+            self.wfile.write(gcode_path.read_bytes())
+            return
+        asset_match = __import__("re").fullmatch(r"/api/planar/assets/([A-Za-z0-9_-]+)(/thumbnail)?", request_path)
+        if asset_match:
+            job_id, thumbnail_suffix = asset_match.groups()
+            asset_dir = _planar_asset_dir(job_id)
+            if asset_dir is None:
+                return json_response(self, {"ok": False, "error": "找不到扁平化资产"}, 404)
+            if thumbnail_suffix:
+                thumbnail = asset_dir / "thumbnail.svg"
+                if not thumbnail.is_file():
+                    return json_response(self, {"ok": False, "error": "缩略图不存在"}, 404)
+                body = thumbnail.read_bytes()
+                self.send_response(200); self.send_header("Content-Type", "image/svg+xml; charset=utf-8"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                return
+            try:
+                design = json.loads((asset_dir / "planar_design.json").read_text(encoding="utf-8"))
+                preview = json.loads((asset_dir / "preview_regions.json").read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return json_response(self, {"ok": False, "error": "资产文件不完整"}, 500)
+            files = {path.stem: str(path) for path in asset_dir.glob("part_*.stl")}
+            field_path = asset_dir / "magnetization_field.json"
+            if field_path.is_file():
+                files["magnetization_field"] = str(field_path)
+            return json_response(self, {"ok": True, "job_id": job_id, "design": design, "preview_regions": preview, "files": files})
+        if request_path == "/api/planar/assets":
+            return json_response(self, {"ok": True, "assets": _planar_assets()})
+        asset_match = __import__("re").fullmatch(r"/api/planar/assets/([A-Za-z0-9_-]+)(/thumbnail)?", request_path)
+        if asset_match:
+            job_id, thumbnail_suffix = asset_match.groups()
+            asset_dir = _planar_asset_dir(job_id)
+            if asset_dir is None:
+                return json_response(self, {"ok": False, "error": "找不到扁平化资产"}, 404)
+            if thumbnail_suffix:
+                thumbnail = asset_dir / "thumbnail.svg"
+                if not thumbnail.is_file():
+                    return json_response(self, {"ok": False, "error": "缩略图不存在"}, 404)
+                body = thumbnail.read_bytes()
+                self.send_response(200); self.send_header("Content-Type", "image/svg+xml; charset=utf-8"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                return
+            try:
+                design = json.loads((asset_dir / "planar_design.json").read_text(encoding="utf-8"))
+                preview = json.loads((asset_dir / "preview_regions.json").read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return json_response(self, {"ok": False, "error": "资产文件不完整"}, 500)
+            return json_response(self, {"ok": True, "job_id": job_id, "design": design, "preview_regions": preview})
         if urlparse(self.path).path == "/api/correction/jobs":
             with CORRECTION_JOBS_LOCK:
                 jobs = []
@@ -1086,19 +1550,41 @@ class Handler(BaseHTTPRequestHandler):
                     public["approval"] = manifest.get("approval", {})
                     public["accepted_revision"] = manifest.get("accepted_revision")
                 return json_response(self, {"ok": True, "job": public})
-        if self.path.startswith("/api/inference/tasks/"):
-            task_id = self.path.removeprefix("/api/inference/tasks/").strip("/")
+        if request_path.startswith("/api/inference/tasks/"):
+            task_id = request_path.removeprefix("/api/inference/tasks/").strip("/")
             with INFERENCE_TASKS_LOCK:
                 task = dict(INFERENCE_TASKS.get(task_id, {}))
             if not task:
                 return json_response(self, {"ok": False, "error": "未找到该推理任务"}, 404)
             return json_response(self, {"ok": True, "task": task})
-        if self.path == "/api/inference/tasks":
+        if request_path == "/api/inference/tasks":
             with INFERENCE_TASKS_LOCK:
                 tasks = list(INFERENCE_TASKS.values())
             tasks.sort(key=lambda item: item.get("created_at", ""), reverse=True)
+            if parse_qs(urlparse(self.path).query).get("include_runs") == ["1"]:
+                known_outputs = {str(Path(item.get("output_dir", "")).resolve()) for item in tasks if item.get("output_dir")}
+                try:
+                    for metadata_path in OUTPUT_ROOT.glob("*/metadata.json"):
+                        output_dir = metadata_path.parent.resolve()
+                        if output_dir in known_outputs:
+                            continue
+                        try:
+                            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                        except (OSError, json.JSONDecodeError):
+                            continue
+                        tasks.append({
+                            "task_id": output_dir.name,
+                            "state": "ready" if (output_dir / "structure.json").is_file() else "metadata_only",
+                            "created_at": str(metadata.get("created_at", metadata.get("timestamp", ""))),
+                            "output_dir": str(output_dir),
+                            "structure_path": str(output_dir / "structure.json") if (output_dir / "structure.json").is_file() else "",
+                            "metadata": metadata,
+                        })
+                except OSError:
+                    pass
+            tasks.sort(key=lambda item: item.get("created_at", ""), reverse=True)
             latest = dict(tasks[0]) if tasks else None
-            if latest and latest.get("state") == "ready":
+            if latest and latest.get("state") == "ready" and latest.get("structure_path"):
                 try:
                     structure_path = Path(latest["structure_path"]).resolve()
                     structure_path.relative_to(OUTPUT_ROOT)
@@ -1113,8 +1599,8 @@ class Handler(BaseHTTPRequestHandler):
                     latest["state"] = "error"
                     latest["error"] = "Structure JSON 无法读取或路径无效"
             return json_response(self, {"ok": True, "latest": latest, "tasks": tasks[:20]})
-        if self.path.startswith("/api/structure-correction/preview/"):
-            preview_name = self.path.removeprefix("/api/structure-correction/preview/")
+        if request_path.startswith("/api/structure-correction/preview/"):
+            preview_name = request_path.removeprefix("/api/structure-correction/preview/")
             if not preview_name.endswith(".glb") or Path(preview_name).name != preview_name:
                 return json_response(self, {"ok": False, "error": "预览资源路径无效"}, 404)
             preview_path = (OUTPUT_ROOT / ".ai4d-review-previews" / preview_name).resolve()
@@ -1127,6 +1613,125 @@ class Handler(BaseHTTPRequestHandler):
             body = preview_path.read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "model/gltf-binary")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if request_path.startswith("/api/vision-review/assets/") or request_path.startswith("/api/vision-review/package/"):
+            import io
+            import zipfile
+            parts = [part for part in urlparse(self.path).path.split("/") if part]
+            query = parse_qs(urlparse(self.path).query)
+            run_name = str(query.get("run", [""])[0])
+            if not run_name or Path(run_name).name != run_name:
+                return json_response(self, {"ok": False, "error": "推理运行 ID 无效"}, 400)
+            run_dir = (OUTPUT_ROOT / run_name).resolve()
+            try:
+                run_dir.relative_to(OUTPUT_ROOT.resolve())
+            except ValueError:
+                return json_response(self, {"ok": False, "error": "推理运行路径无效"}, 403)
+            if not run_dir.is_dir():
+                return json_response(self, {"ok": False, "error": "推理运行不存在"}, 404)
+            review_root = (run_dir / "revisions" / "vision-review").resolve()
+            if len(parts) >= 4 and (len(parts[3]) != 24 or any(char not in "0123456789abcdef" for char in parts[3])):
+                return json_response(self, {"ok": False, "error": "审核 revision ID 无效"}, 400)
+            if len(parts) == 5 and parts[:3] == ["api", "vision-review", "assets"]:
+                review_dir = (review_root / parts[3]).resolve()
+                try:
+                    review_dir.relative_to(review_root)
+                except ValueError:
+                    return json_response(self, {"ok": False, "error": "审核资产路径无效"}, 403)
+                filename = parts[4]
+                if filename not in {f"view_{name}.png" for name in ("front", "back", "left", "right", "top", "bottom")}:
+                    return json_response(self, {"ok": False, "error": "审核视图名称无效"}, 403)
+                asset_path = review_dir / filename
+                content_type = "image/png"
+                manifest_path = review_dir / "manifest.json"
+                if not manifest_path.is_file():
+                    return json_response(self, {"ok": False, "error": "审核视图缺少来源清单"}, 409)
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    structure = json.loads((run_dir / "structure.json").read_text(encoding="utf-8"))
+                    current_hash = _file_sha256(run_dir / "structure.json")
+                    expected_mesh_hash = str(structure.get("input", {}).get("model_fingerprint", "")).removeprefix("sha256:")
+                except (OSError, ValueError, json.JSONDecodeError):
+                    return json_response(self, {"ok": False, "error": "无法验证审核视图来源"}, 409)
+                if manifest.get("source_structure_sha256") != current_hash.removeprefix("sha256:") or manifest.get("source_mesh_sha256") != expected_mesh_hash:
+                    return json_response(self, {"ok": False, "error": "审核视图来源哈希不匹配"}, 409)
+                expected_render_id = hashlib.sha256((str((run_dir / "structure.json").resolve()) + current_hash.removeprefix("sha256:")).encode("utf-8")).hexdigest()[:24]
+                if parts[3] != expected_render_id:
+                    return json_response(self, {"ok": False, "error": "审核资产 revision 与源哈希不匹配"}, 409)
+                try:
+                    resolved_asset = asset_path.resolve()
+                    resolved_asset.relative_to(review_dir.resolve())
+                except ValueError:
+                    return json_response(self, {"ok": False, "error": "审核图像路径越界"}, 403)
+                if not asset_path.is_file() or asset_path.stat().st_size == 0 or asset_path.stat().st_size > MAX_IMAGE_BYTES:
+                    return json_response(self, {"ok": False, "error": "审核图像缺失、为空或超过大小限制"}, 409)
+            elif len(parts) == 4 and parts[:3] == ["api", "vision-review", "package"]:
+                review_dir = (review_root / parts[3]).resolve()
+                try:
+                    review_dir.relative_to(review_root)
+                except ValueError:
+                    return json_response(self, {"ok": False, "error": "提示包路径无效"}, 403)
+                try:
+                    audit_path = review_dir / "review_audit.json"
+                    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+                    current_hash = _file_sha256(run_dir / "structure.json")
+                    if audit.get("review_id") != parts[3] or audit.get("source_structure_sha256") != current_hash.removeprefix("sha256:"):
+                        raise ValueError("提示包来源哈希不匹配")
+                    for filename, digest in audit.get("files", {}).items():
+                        if Path(filename).name != filename:
+                            raise ValueError("审核清单文件名无效")
+                        source_path = review_dir / filename
+                        path = source_path.resolve()
+                        path.relative_to(review_dir)
+                        if source_path.is_symlink():
+                            raise ValueError("审核包文件不能是符号链接")
+                        if not path.is_file() or _file_sha256(path) != digest:
+                            raise ValueError("提示包文件缺失或哈希不匹配")
+                    if len(audit.get("files", {})) > 16 or sum((review_dir / name).stat().st_size for name in audit.get("files", {})) > 64 * 1024 * 1024:
+                        raise ValueError("提示包超出文件数量或总大小限制")
+                    allowed_package_files = {"instruct_particulate_prompt_package.json", "kinematic_tree.json", "point_prompts.json", "vision_feedback.json", "render_manifest.json", "source_structure.json"}
+                    if set(audit.get("files", {})) != allowed_package_files:
+                        raise ValueError("提示包文件列表不完整或包含未知文件")
+                    if any(Path(name).name != name or name in {".", ".."} for name in audit["files"]):
+                        raise ValueError("提示包包含非法文件路径")
+                    package = json.loads((review_dir / "instruct_particulate_prompt_package.json").read_text(encoding="utf-8"))
+                    if "source_structure.json" not in audit.get("files", {}):
+                        raise ValueError("审核包未登记源 Structure snapshot")
+                    snapshot_path = (review_dir / "source_structure.json").resolve()
+                    snapshot_path.relative_to(review_dir)
+                    if not snapshot_path.is_file() or _file_sha256(snapshot_path) != audit["files"]["source_structure.json"]:
+                        raise ValueError("审核包源 Structure snapshot 哈希不匹配")
+                    if _file_sha256(snapshot_path).removeprefix("sha256:") != current_hash.removeprefix("sha256:"):
+                        raise ValueError("审核包源 Structure 与当前运行文件不一致")
+                    if package.get("review_id") != parts[3] or package.get("source_structure_sha256") != current_hash.removeprefix("sha256:"):
+                        raise ValueError("提示包元数据与来源不匹配")
+                    archive_entries = [(review_dir / filename, filename) for filename in audit["files"]]
+                    buffer = io.BytesIO()
+                    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                        for path, name in archive_entries:
+                            archive.write(path, arcname=name)
+                    body = buffer.getvalue()
+                except (OSError, ValueError, KeyError, json.JSONDecodeError, zipfile.BadZipFile) as exc:
+                    return json_response(self, {"ok": False, "error": f"提示包不存在、损坏或哈希校验失败：{exc}"}, 409)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition", f'attachment; filename="vision-review-{parts[3]}.zip"')
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            else:
+                return json_response(self, {"ok": False, "error": "审核资产路径无效"}, 404)
+            if not asset_path.is_file():
+                return json_response(self, {"ok": False, "error": "审核资产尚未生成"}, 404)
+            body = asset_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -1156,23 +1761,206 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if self.path == "/api/moonraker/status":
+        if request_path == "/api/moonraker/config":
+            return json_response(self, {"ok": True, "config": _moonraker_config(), "device_control_enabled": DEVICE_CONTROL_ENABLED})
+        if request_path == "/api/moonraker/status":
             try:
-                result = moonraker_get("/printer/objects/query?webhooks&print_stats&virtual_sdcard&extruder")
-                return json_response(self, {"ok": True, "data": result})
+                result = _moonraker_status()
+                return json_response(self, {"ok": True, **result, "data": result})
             except (RuntimeError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-                return json_response(self, {"ok": False, "error": str(exc)}, 502)
-        if self.path.startswith("/api/config"):
+                return json_response(self, {"ok": False, "online": False, "error": str(exc), "device_control_enabled": DEVICE_CONTROL_ENABLED}, 502)
+        if request_path == "/api/config":
             with MODEL_CONFIG_LOCK:
                 model_configured = bool(MODEL_CONFIG["base_url"] and MODEL_CONFIG["model"] and MODEL_CONFIG["api_key"])
                 model_settings = {"base_url": MODEL_CONFIG["base_url"], "model": MODEL_CONFIG["model"], "configured": model_configured}
-            return json_response(self, {"particulate_url": os.environ.get("PARTICULATE_URL", "http://localhost:7860"), "moonraker_url": MOONRAKER_URL, "device_control_enabled": DEVICE_CONTROL_ENABLED, "model": model_settings})
-        self.serve_static()
+            return json_response(self, {"particulate_url": os.environ.get("PARTICULATE_URL", "http://localhost:7860"), "moonraker_url": _moonraker_config()["url"], "device_control_enabled": DEVICE_CONTROL_ENABLED, "model": model_settings})
+        return json_response(self, {"error": "未找到接口"}, 404)
 
     def do_POST(self) -> None:  # noqa: N802
         try:
-            payload = read_json(self)
             request_path = urlparse(self.path).path
+            content_type = self.headers.get("Content-Type", "")
+            image_base64 = None
+            if request_path == "/api/planar/generate" and content_type.lower().startswith("multipart/form-data"):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 12 * 1024 * 1024:
+                    return json_response(self, {"ok": False, "error": "请求体不能超过 12 MB"}, 413)
+                raw = self.rfile.read(length)
+                message = cgi.FieldStorage(fp=__import__("io").BytesIO(raw), headers=self.headers, environ={"REQUEST_METHOD": "POST", "CONTENT_TYPE": content_type})
+                payload = {key: message.getfirst(key) for key in ("prompt", "footprint_mm", "layer_height_mm", "nozzle_mm") if message.getfirst(key) is not None}
+                if "image" in message and message["image"].file:
+                    image = message["image"]
+                    image_bytes = image.file.read(8 * 1024 * 1024 + 1)
+                    if len(image_bytes) > 8 * 1024 * 1024:
+                        return json_response(self, {"ok": False, "error": "参考图片不能超过 8 MB"}, 413)
+                    mime = image.type or "image/png"
+                    image_base64 = f"data:{mime};base64," + base64.b64encode(image_bytes).decode("ascii")
+            else:
+                payload = read_json(self)
+                image_base64 = payload.pop("image_base64", None)
+                if not isinstance(payload, dict):
+                    return json_response(self, {"ok": False, "error": "请求必须是 JSON 对象"}, 400)
+            if request_path == "/api/settings":
+                llm = payload.get("llm") if isinstance(payload.get("llm"), dict) else {}
+                moonraker = payload.get("moonraker") if isinstance(payload.get("moonraker"), dict) else {}
+                previous = _user_settings()
+                api_url = str(llm.get("api_url", "")).strip()
+                model_name = str(llm.get("model_name", "")).strip()
+                api_key = str(llm.get("api_key", "")).strip() or previous["llm"]["api_key"]
+                if api_url:
+                    _chat_completions_url(api_url)
+                if any((api_url, model_name, api_key)) and not all((api_url, model_name, api_key)):
+                    raise ValueError("请先在右上角设置中填写 API URL、模型名称和 API Key")
+                saved = {
+                    "llm": {"api_url": api_url, "model_name": model_name, "api_key": api_key},
+                    "moonraker": {
+                        "moonraker_url": _validate_http_url(moonraker.get("moonraker_url", ""), "Moonraker URL") if moonraker.get("moonraker_url") else "",
+                        "fluidd_url": _validate_http_url(moonraker.get("fluidd_url", ""), "Fluidd URL") if moonraker.get("fluidd_url") else "",
+                    },
+                }
+                _save_user_settings(saved)
+                response = json.loads(json.dumps(saved))
+                response["llm"]["api_key_configured"] = bool(api_key)
+                response["llm"]["api_key"] = ""
+                return json_response(self, {"ok": True, "settings": response})
+            if request_path == "/api/planar/generate":
+                try:
+                    for key in ("footprint_mm", "layer_height_mm", "nozzle_mm"):
+                        if key in payload and isinstance(payload[key], str):
+                            payload[key] = json.loads(payload[key])
+                    constraints = payload.get("constraints") if isinstance(payload.get("constraints"), dict) else {}
+                    for key in ("footprint_mm", "layer_height_mm", "nozzle_mm"):
+                        if key in payload:
+                            constraints[key] = payload[key]
+                    if not str(payload.get("prompt", "")).strip():
+                        raise ValueError("请提供结构描述")
+                    if payload.get("structure_style", "auto") not in {"auto", "continuous", "segmented"}:
+                        payload["structure_style"] = "auto"
+                except (ValueError, json.JSONDecodeError) as exc:
+                    return json_response(self, {"ok": False, "error": str(exc)}, 400)
+                task_id = uuid.uuid4().hex
+                now = __import__("time").time()
+                with PLANAR_GENERATION_LOCK:
+                    PLANAR_GENERATION_TASKS[task_id] = {"task_id": task_id, "status": "running", "stage": "queued", "percent": 5, "message": "排队准备生成", "created_at": now, "updated_at": now}
+                    while len(PLANAR_GENERATION_TASKS) > 100:
+                        PLANAR_GENERATION_TASKS.pop(next(iter(PLANAR_GENERATION_TASKS)))
+                threading.Thread(target=_run_planar_generation, args=(task_id, payload, image_base64), daemon=True, name=f"planar-generate-{task_id[:8]}").start()
+                return json_response(self, {"ok": True, "task_id": task_id, "status": "running"}, 202)
+            if request_path == "/api/planar/compile":
+                if not isinstance(payload, dict):
+                    return json_response(self, {"ok": False, "errors": [{"code": "invalid_payload", "message": "请求必须是 planar_design JSON 对象"}]}, 400)
+                design = payload.get("design", payload)
+                if not isinstance(design, dict):
+                    return json_response(self, {"ok": False, "errors": [{"code": "invalid_payload", "message": "请求必须包含 planar_design 对象"}]}, 400)
+                runs_root = PROJECT_ROOT / "runs"
+                update_job_id = payload.get("update_job_id")
+                if update_job_id is not None:
+                    output_dir = _planar_asset_dir(str(update_job_id))
+                    if output_dir is None:
+                        return json_response(self, {"ok": False, "error": "待更新的 AI 资产不存在或不完整"}, 404)
+                    (output_dir / "slice_inject.json").unlink(missing_ok=True)
+                    (output_dir / "magnetized.gcode").unlink(missing_ok=True)
+                    job_id = str(update_job_id)
+                else:
+                    job_id = uuid.uuid4().hex
+                    output_dir = runs_root / job_id
+                backup_dir = runs_root / f".{job_id}.backup-{uuid.uuid4().hex}" if update_job_id else None
+                try:
+                    if backup_dir:
+                        shutil.copytree(output_dir, backup_dir)
+                    result = compile_planar_design(design, output_dir, update_existing=bool(update_job_id))
+                except PlanarValidationError as exc:
+                    if backup_dir and backup_dir.exists():
+                        shutil.rmtree(output_dir, ignore_errors=True)
+                        backup_dir.rename(output_dir)
+                    return json_response(self, {"ok": False, "validation_report": exc.to_dict(), "errors": exc.to_dict()["errors"]}, 400)
+                except Exception:
+                    if backup_dir and backup_dir.exists():
+                        shutil.rmtree(output_dir, ignore_errors=True)
+                        backup_dir.rename(output_dir)
+                    raise
+                else:
+                    if backup_dir:
+                        shutil.rmtree(backup_dir, ignore_errors=True)
+                return json_response(self, {"ok": True, **result.to_dict()}, 201)
+            if request_path == "/api/planar/slice-inject":
+                job_id = str(payload.get("job_id", ""))
+                asset_dir = _planar_asset_dir(job_id)
+                if not asset_dir:
+                    return json_response(self, {"ok": False, "error": "模型任务不存在或不完整"}, 404)
+                (asset_dir / "slice_inject.json").unlink(missing_ok=True)
+                (asset_dir / "magnetized.gcode").unlink(missing_ok=True)
+                try:
+                    mag_field = json.loads((asset_dir / "magnetization_field.json").read_text(encoding="utf-8"))
+                    center = payload.get("bed_center_xy_mm", mag_field.get("bed_transform", {}).get("translate_xy_mm", [150, 150]))
+                    if not isinstance(center, list) or len(center) != 2:
+                        raise ValueError("热床中心必须包含 X/Y 两个数值")
+                    slice_config = {"layer_height_mm": float(payload.get("layer_height_mm", 0.3)), "nozzle_diameter_mm": float(payload.get("nozzle_diameter_mm", 0.6)), "bed_center_xy_mm": [float(center[0]), float(center[1])], "spatial_offset_mm": float(payload.get("spatial_offset_mm", 0)), "temporal_offset_ms": float(payload.get("temporal_offset_ms", 0)), "printer_profile": str(payload.get("printer_profile", "")), "filament_profile": str(payload.get("filament_profile", "")), "print_profile": str(payload.get("print_profile", ""))}
+                    record_path = asset_dir / "slice_inject.json"
+                    if record_path.exists():
+                        previous = json.loads(record_path.read_text(encoding="utf-8"))
+                        if previous.get("slice_config") != slice_config:
+                            record_path.unlink(missing_ok=True)
+                            (asset_dir / "magnetized.gcode").unlink(missing_ok=True)
+                    mag_field["bed_transform"]["translate_xy_mm"] = [float(center[0]), float(center[1])]
+                    mag_field["compensation"] = {"spatial_offset_mm": float(payload.get("spatial_offset_mm", 0)), "temporal_offset_ms": float(payload.get("temporal_offset_ms", 0))}
+                    stl_t0, stl_t1 = asset_dir / "part_T0.stl", asset_dir / "part_T1.stl"
+                    if not stl_t0.is_file():
+                        return json_response(self, {"ok": False, "error": "编译资产缺少 part_T0.stl"}, 400)
+                    profile = SliceProfile(slice_config["layer_height_mm"], tuple(slice_config["bed_center_xy_mm"]), slice_config["nozzle_diameter_mm"], slice_config["printer_profile"], slice_config["filament_profile"], slice_config["print_profile"])
+                    raw_path = asset_dir / "sliced.gcode"
+                    slice_stl_to_gcode(stl_t0, stl_t1 if stl_t1.is_file() else None, profile, raw_path)
+                    injection = inject_magnetization(raw_path, mag_field, asset_dir / "magnetized.gcode", mag_field["compensation"])
+                    raw_path.unlink(missing_ok=True)
+                    record = {"job_id": job_id, "gcode": injection.output_gcode.name, "preview": injection.preview_path.name, "safety_report": injection.safety_report, "statistics": injection.preview["statistics"], "slice_config": slice_config, "created_at": __import__("datetime").datetime.now().astimezone().isoformat()}
+                    (asset_dir / "slice_inject.json").write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    return json_response(self, {"ok": True, **record, "download_url": f"/api/planar/download/{job_id}", "preview": injection.preview}, 201)
+                except SlicerNotFoundError as exc:
+                    (asset_dir / "sliced.gcode").unlink(missing_ok=True)
+                    (asset_dir / "magnetized.gcode").unlink(missing_ok=True)
+                    (asset_dir / "slice_inject.json").unlink(missing_ok=True)
+                    return json_response(self, {"ok": False, "error": str(exc), "code": "slicer_not_found"}, 503)
+                except SafetyLimitExceededError as exc:
+                    (asset_dir / "sliced.gcode").unlink(missing_ok=True)
+                    (asset_dir / "magnetized.gcode").unlink(missing_ok=True)
+                    (asset_dir / "slice_inject.json").unlink(missing_ok=True)
+                    return json_response(self, {"ok": False, "error": str(exc), "safety_report": exc.report}, 400)
+                except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
+                    (asset_dir / "sliced.gcode").unlink(missing_ok=True)
+                    (asset_dir / "magnetized.gcode").unlink(missing_ok=True)
+                    (asset_dir / "slice_inject.json").unlink(missing_ok=True)
+                    return json_response(self, {"ok": False, "error": str(exc)}, 400)
+            if request_path == "/api/moonraker/dispatch":
+                if not DEVICE_CONTROL_ENABLED:
+                    return json_response(self, {"ok": False, "error": "设备控制未授权；需设置 AI4D_ENABLE_DEVICE_CONTROL=1"}, 403)
+                job_id = str(payload.get("job_id", ""))
+                asset_dir = _planar_asset_dir(job_id)
+                record_path = asset_dir / "slice_inject.json" if asset_dir else None
+                if not record_path or not record_path.is_file():
+                    return json_response(self, {"ok": False, "error": "该任务没有通过安全校验的切片记录"}, 400)
+                try:
+                    record = json.loads(record_path.read_text(encoding="utf-8"))
+                    if not record.get("safety_report", {}).get("passed"):
+                        return json_response(self, {"ok": False, "error": "Pre-flight 安全校验未通过，禁止下发"}, 400)
+                    path = asset_dir / "magnetized.gcode"
+                    if not path.is_file():
+                        return json_response(self, {"ok": False, "error": "安全校验后的 G-code 文件不存在"}, 400)
+                    import uuid as _uuid
+                    boundary = "----AI4D" + _uuid.uuid4().hex
+                    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{job_id}.gcode\"\r\nContent-Type: text/plain\r\n\r\n").encode() + path.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+                    base = _moonraker_base_url()
+                    if not base:
+                        raise RuntimeError("Moonraker URL 未配置")
+                    upload_request = urllib.request.Request(f"{base}/server/files/upload?root=gcodes", data=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}, method="POST")
+                    with urllib.request.urlopen(upload_request, timeout=30) as response:
+                        upload_result = json.loads(response.read().decode("utf-8"))
+                    started = False
+                    if payload.get("start_print"):
+                        _moonraker_request("/printer/print/start", {"filename": f"{job_id}.gcode"}, timeout=15)
+                        started = True
+                    return json_response(self, {"ok": True, "uploaded": True, "started": started, "result": upload_result})
+                except (OSError, ValueError, RuntimeError) as exc:
+                    return json_response(self, {"ok": False, "error": str(exc)}, 502)
             if request_path in {"/api/web/shutdown", "/api/web/restart"}:
                 if not ipaddress.ip_address(self.client_address[0]).is_loopback:
                     return json_response(self, {"ok": False, "error": "服务管理仅允许本机操作"}, 403)
@@ -1202,6 +1990,48 @@ class Handler(BaseHTTPRequestHandler):
                         INFERENCE_TASKS.pop(next(iter(INFERENCE_TASKS)))
                     _save_inference_tasks()
                 return json_response(self, {"ok": True, "task": task})
+            if request_path == "/api/moonraker/config":
+                config = {
+                    "url": _validate_http_url(payload.get("url", ""), "Moonraker URL") if payload.get("url") else "",
+                    "fluidd_url": _validate_http_url(payload.get("fluidd_url", ""), "Fluidd URL") if payload.get("fluidd_url") else "",
+                }
+                with MOONRAKER_CONFIG_LOCK:
+                    MOONRAKER_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    temporary = MOONRAKER_CONFIG_FILE.with_suffix(".tmp")
+                    temporary.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    temporary.replace(MOONRAKER_CONFIG_FILE)
+                return json_response(self, {"ok": True, "config": config})
+            if request_path == "/api/moonraker/magnet-test":
+                if not DEVICE_CONTROL_ENABLED:
+                    return json_response(self, {"ok": False, "error": "设备控制未启用；磁化测试命令未发送。"}, 403)
+                direction = payload.get("direction")
+                polarity = payload.get("polarity")
+                duration_ms = payload.get("duration_ms", 500)
+                if direction not in {"+z", "-z", "off"}:
+                    raise ValueError("磁化方向只允许 +z、-z 或 off")
+                expected_polarity = {"+z": 1, "-z": -1, "off": 0}[direction]
+                if type(polarity) is not int or polarity != expected_polarity:
+                    raise ValueError("磁化极性必须与所选 Z 轴方向一致")
+                if type(duration_ms) is not int or not 1 <= duration_ms <= MAGNET_MAX_DURATION_MS:
+                    raise ValueError(f"测试时长必须为 1 至 {MAGNET_MAX_DURATION_MS} ms")
+                if direction == "off":
+                    _send_klipper_script("MAG_OFF")
+                else:
+                    _send_klipper_script(f"MAG_SET DIRECTION=z_axis_only POLARITY={polarity} DURATION_MS={duration_ms}")
+                return json_response(self, {"ok": True, "direction": direction, "polarity": polarity, "duration_ms": duration_ms, "message": "磁化测试命令已发送"})
+            if request_path == "/api/moonraker/estop":
+                magnet_error = None
+                moonraker_error = None
+                try:
+                    _send_klipper_script("MAG_ESTOP")
+                except (RuntimeError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+                    magnet_error = str(exc)
+                try:
+                    _moonraker_request("/printer/emergency_stop", {}, timeout=5)
+                except (RuntimeError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+                    moonraker_error = str(exc)
+                ok = moonraker_error is None
+                return json_response(self, {"ok": ok, "mag_estop_sent": magnet_error is None, "moonraker_estop_sent": moonraker_error is None, "errors": [item for item in (magnet_error, moonraker_error) if item], "message": "紧急停止命令已发送" if ok else "Moonraker 紧急停止请求失败"}, 200 if ok else 502)
             if request_path == "/api/correction/jobs":
                 structure_path = str(payload.get("structure_path", "")).strip()
                 if not structure_path:
@@ -1256,6 +2086,267 @@ class Handler(BaseHTTPRequestHandler):
                     "follow_up_prompt": _review_followup_prompt(checks),
                     "missing_checks": [key for key in CHECK_KEYS if not checks[key]],
                 })
+            if request_path == "/api/vision-review/render":
+                structure_path, structure, structure_sha256, output_dir = _safe_structure_context(str(payload.get("structure_path", "")))
+                review_dir = _rendered_six_view_dir(structure_path, structure, structure_sha256, output_dir)
+                from urllib.parse import quote
+                images = []
+                for name in ("front", "back", "left", "right", "top", "bottom"):
+                    path = review_dir / f"view_{name}.png"
+                    images.append({"view": name, "filename": path.name, "url": f"/api/vision-review/assets/{review_dir.name}/{path.name}?run={quote(output_dir.name)}"})
+                return json_response(self, {"ok": True, "structure_path": str(structure_path), "structure_sha256": structure_sha256, "render_id": review_dir.name, "views": images, "manifest": json.loads((review_dir / "manifest.json").read_text(encoding="utf-8"))})
+            if request_path == "/api/vision-review/analyze":
+                structure_path, structure, structure_sha256, output_dir = _safe_structure_context(str(payload.get("structure_path", "")))
+                render_dir = _rendered_six_view_dir(structure_path, structure, structure_sha256, output_dir)
+                render_manifest = json.loads((render_dir / "manifest.json").read_text(encoding="utf-8"))
+                view_names = [f"view_{name}.png" for name in ("front", "back", "left", "right", "top", "bottom")]
+                if any(not (render_dir / name).is_file() or (render_dir / name).stat().st_size == 0 for name in view_names):
+                    raise ValueError("六视图渲染不完整；请重新生成后再分析")
+                review_root = output_dir / "revisions" / "vision-review"
+                review_dir = (review_root / uuid.uuid4().hex[:24]).resolve()
+                review_dir.relative_to(review_root.resolve())
+                user_prompt = str(payload.get("prompt", "")).strip()[:4000]
+                content: list[dict[str, Any]] = [{"type": "text", "text": (
+                    "Inspect the six orthographic Blender views of an Instruct-Particulate inference. "
+                    "The views are front/back/left/right/top/bottom; segmentation objects are named by Structure part ID and official link ID; red lines/markers show predicted joint axes/origins. "
+                    "Return exactly one JSON object matching the provided schema. Do not claim 2D views prove hidden topology or precise 3D measurements. "
+                    "Only refer to IDs present in the structure. Do not generate point_prompt coordinates: a 2D view cannot establish a measured 3D surface point. Always set point_prompt to null; a human will select points later in a coordinate-verified tool. "
+                    "Do not invent a split/merge face mask: explain evidence and suggest concrete kinematic/link prompts. "
+                    f"User focus: {user_prompt or 'Review segmentation coherence, part boundaries, parent-child relations and joint axis placement.'}\n"
+                    f"Structure: {json.dumps({key: structure.get(key) for key in ('coordinate_system','input','parts','joints')}, ensure_ascii=False)}\n"
+                    f"Schema: {json.dumps(_load_schema('vision_feedback'), ensure_ascii=False)}"
+                )}]
+                image_names = []
+                for view in ("front", "back", "left", "right", "top", "bottom"):
+                    path = render_dir / f"view_{view}.png"
+                    if not path.is_file() or path.stat().st_size > MAX_IMAGE_BYTES:
+                        raise ValueError(f"六视图 {view} 缺失或超过图像大小限制")
+                    image_names.append(path.name)
+                    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+                    content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}})
+                response = _model_request("chat/completions", payload={"model": MODEL_CONFIG["model"], "temperature": 0.1, "max_tokens": 4096, "messages": [{"role": "user", "content": content}], "response_format": {"type": "json_object"}})
+                try:
+                    feedback = json.loads(response["choices"][0]["message"]["content"])
+                except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+                    raise RuntimeError("视觉模型未返回有效 JSON") from exc
+                errors = _validate_vision_feedback(feedback, structure)
+                if errors:
+                    raise ValueError("视觉反馈校验失败：" + "; ".join(errors))
+                review_root.mkdir(parents=True, exist_ok=True)
+                for _ in range(3):
+                    review_dir = (review_root / uuid.uuid4().hex[:24]).resolve()
+                    review_dir.relative_to(review_root.resolve())
+                    try:
+                        review_dir.mkdir(parents=False, exist_ok=False)
+                        break
+                    except FileExistsError:
+                        continue
+                else:
+                    raise RuntimeError("无法分配唯一审核 revision ID")
+                for name in view_names:
+                    (review_dir / name).symlink_to(render_dir / name)
+                feedback_path = review_dir / "vision_feedback.json"
+                feedback_path.write_text(json.dumps({"review_id": review_dir.name, "source_render_revision": render_dir.name, "source_structure_sha256": structure_sha256.removeprefix("sha256:"), "feedback": feedback}, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+                view_urls = [{"view": name.removeprefix("view_").removesuffix(".png"), "filename": name, "url": f"/api/vision-review/assets/{render_dir.name}/{name}?run={quote(output_dir.name)}"} for name in view_names]
+                return json_response(self, {"ok": True, "review_id": review_dir.name, "render_id": render_dir.name, "feedback": feedback, "views": view_urls, "manifest": render_manifest, "saved": True, "prediction_rerun": False, "note": "反馈已保存为独立审核候选；源六视图 revision 保持只读，未修改预测，也未触发新推理。"})
+            if request_path == "/api/vision-review/prompt-package":
+                structure_path, structure, structure_sha256, output_dir = _safe_structure_context(str(payload.get("structure_path", "")))
+                review_id = str(payload.get("review_id", ""))
+                if len(review_id) != 24 or any(char not in "0123456789abcdef" for char in review_id):
+                    raise ValueError("审核结果 ID 无效")
+                review_root = (output_dir / "revisions" / "vision-review").resolve()
+                review_dir = (review_root / review_id).resolve()
+                review_dir.relative_to(review_root)
+                feedback_path = review_dir / "vision_feedback.json"
+                if not feedback_path.is_file():
+                    raise FileNotFoundError("视觉审核结果不存在")
+                saved_feedback = json.loads(feedback_path.read_text(encoding="utf-8"))
+                if saved_feedback.get("source_structure_sha256") != structure_sha256.removeprefix("sha256:"):
+                    raise ValueError("视觉审核源 Structure 已变化，请重新运行审核")
+                if saved_feedback.get("review_id") != review_id:
+                    raise ValueError("审核结果 ID 不匹配")
+                render_id = str(saved_feedback.get("source_render_revision", ""))
+                if len(render_id) != 24 or any(char not in "0123456789abcdef" for char in render_id):
+                    raise ValueError("审核反馈的源视图 revision ID 无效")
+                render_dir = (review_root / render_id).resolve()
+                render_dir.relative_to(review_root)
+                render_manifest_path = render_dir / "manifest.json"
+                if not render_manifest_path.is_file():
+                    raise ValueError("源视图 revision manifest 不存在")
+                render_manifest = json.loads(render_manifest_path.read_text(encoding="utf-8"))
+                expected_render_id = hashlib.sha256((str(structure_path.resolve()) + _file_sha256(structure_path).removeprefix("sha256:")).encode("utf-8")).hexdigest()[:24]
+                if render_id != expected_render_id or _file_sha256(structure_path).removeprefix("sha256:") != render_manifest.get("source_structure_sha256"):
+                    raise ValueError("审核结果与当前隔离六视图 revision 不匹配")
+                feedback = saved_feedback.get("feedback", {})
+                raw_indices = payload.get("selected_findings", [])
+                if not isinstance(raw_indices, list) or not raw_indices or any(not isinstance(index, int) or isinstance(index, bool) for index in raw_indices):
+                    raise ValueError("请至少选择一条审核反馈")
+                if len(set(raw_indices)) != len(raw_indices):
+                    raise ValueError("审核反馈索引不得重复")
+                selected = sorted(set(raw_indices))
+                if any(index < 0 or index >= len(feedback.get("findings", [])) for index in selected):
+                    raise ValueError("审核反馈索引无效")
+                human_review = saved_feedback.get("human_review") or {}
+                confirmed_indices = {int(value) for value in human_review.get("confirmed_finding_indices", [])}
+                if not set(selected).issubset(confirmed_indices):
+                    raise ValueError("提示包只能包含已人工确认的 finding")
+                package = _prompt_package(structure, feedback, selected)
+                package["source_structure_sha256"] = structure_sha256.split(":", 1)[-1]
+                package["review_id"] = review_id
+                package["source_render_revision"] = render_id
+                package["human_review"] = human_review
+                package["created_at"] = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
+                package["artifacts"] = {"kinematic_tree": "kinematic_tree.json", "point_prompts": "point_prompts.json", "review_bundle": "instruct_particulate_prompt_package.json", "review_audit": "review_audit.json", "source_structure": "source_structure.json", "render_manifest": "render_manifest.json"}
+                package_path = review_dir / "instruct_particulate_prompt_package.json"
+                tree_path = review_dir / "kinematic_tree.json"
+                point_path = review_dir / "point_prompts.json"
+                if point_path.is_file():
+                    point_prompt_payload = json.loads(point_path.read_text(encoding="utf-8"))
+                else:
+                    point_prompt_payload = {"prompts": []}
+                package["point_prompts"] = point_prompt_payload
+                tree_path.write_text(json.dumps(package["kinematic_tree"], ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+                structure_snapshot_path = review_dir / "source_structure.json"
+                structure_snapshot_path.write_text(json.dumps(structure, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                render_manifest_snapshot = review_dir / "render_manifest.json"
+                render_manifest_snapshot.write_text(json.dumps(render_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                package_tmp = review_dir / "instruct_particulate_prompt_package.json.tmp"
+                package_tmp.write_text(json.dumps(package, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+                package_tmp.replace(package_path)
+                audit_files = [package_path, tree_path, point_path, feedback_path, render_manifest_snapshot, structure_snapshot_path]
+                audit = {"schema_version": "1.1", "review_id": review_id, "source_structure_sha256": structure_sha256.split(":", 1)[-1], "files": {path.name: _file_sha256(path) for path in audit_files if path.is_file()}}
+                audit_path = review_dir / "review_audit.json"
+                audit_tmp = review_dir / "review_audit.json.tmp"
+                audit_tmp.write_text(json.dumps(audit, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+                audit_tmp.replace(audit_path)
+                return json_response(self, {"ok": True, "package": package, "package_path": str(package_path), "download_url": f"/api/vision-review/package/{review_id}?run={quote(output_dir.name)}", "prediction_rerun": False})
+            if request_path == "/api/vision-review/confirm-findings":
+                structure_path, structure, structure_sha256, output_dir = _safe_structure_context(str(payload.get("structure_path", "")))
+                review_id = str(payload.get("review_id", ""))
+                if len(review_id) != 24 or any(char not in "0123456789abcdef" for char in review_id):
+                    raise ValueError("审核结果 ID 无效")
+                review_root = (output_dir / "revisions" / "vision-review").resolve()
+                review_dir = (review_root / review_id).resolve()
+                review_dir.relative_to(review_root)
+                feedback_path = review_dir / "vision_feedback.json"
+                saved = json.loads(feedback_path.read_text(encoding="utf-8"))
+                if saved.get("source_structure_sha256") != structure_sha256.removeprefix("sha256:") or saved.get("review_id") != review_id:
+                    raise ValueError("审核反馈与源文件不匹配")
+                render_id = str(saved.get("source_render_revision", ""))
+                if len(render_id) != 24 or any(char not in "0123456789abcdef" for char in render_id):
+                    raise ValueError("审核反馈的源视图 revision ID 无效")
+                render_manifest = json.loads(((review_root / render_id) / "manifest.json").read_text(encoding="utf-8"))
+                expected_render_id = hashlib.sha256((str(structure_path.resolve()) + _file_sha256(structure_path).removeprefix("sha256:")).encode("utf-8")).hexdigest()[:24]
+                if render_id != expected_render_id or _file_sha256(structure_path).removeprefix("sha256:") != render_manifest.get("source_structure_sha256"):
+                    raise ValueError("审核反馈关联的视图 revision 来源哈希不匹配")
+                existing_package = review_dir / "instruct_particulate_prompt_package.json"
+                if existing_package.is_file():
+                    existing_package.unlink()
+                (review_dir / "review_audit.json").unlink(missing_ok=True)
+                edits = payload.get("edits")
+                if not isinstance(edits, list) or not edits:
+                    raise ValueError("请提交至少一条人工确认的审核动作")
+                if len({edit.get("index") for edit in edits if isinstance(edit, dict)}) != len(edits):
+                    raise ValueError("人工审核 finding 不得重复")
+                feedback = saved.get("feedback", {})
+                accepted: list[int] = []
+                for edit in edits:
+                    if not isinstance(edit, dict) or not isinstance(edit.get("index"), int) or isinstance(edit.get("index"), bool):
+                        raise ValueError("人工审核项格式无效")
+                    index = edit["index"]
+                    action = str(edit.get("suggested_action", "")).strip()
+                    if index < 0 or index >= len(feedback.get("findings", [])) or not action:
+                        raise ValueError("finding 索引无效或审核动作为空")
+                    feedback["findings"][index]["suggested_action"] = action[:2000]
+                    accepted.append(index)
+                saved["feedback"] = feedback
+                saved["human_review"] = {"reviewer": str(payload.get("reviewer", "local-user"))[:120], "confirmed_finding_indices": sorted(set(accepted)), "confirmed_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()}
+                change_log = saved.setdefault("change_log", [])
+                change_log.append({"event": "confirm_findings", "reviewer": saved["human_review"]["reviewer"], "finding_indices": sorted(set(accepted)), "timestamp": saved["human_review"]["confirmed_at"]})
+                feedback_path.write_text(json.dumps(saved, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+                (review_dir / "instruct_particulate_prompt_package.json").unlink(missing_ok=True)
+                return json_response(self, {"ok": True, "review_id": review_id, "human_review": saved["human_review"], "saved": True})
+            if request_path == "/api/vision-review/confirm-point-prompts":
+                structure_path, structure, structure_sha256, output_dir = _safe_structure_context(str(payload.get("structure_path", "")))
+                review_id = str(payload.get("review_id", ""))
+                if len(review_id) != 24 or any(char not in "0123456789abcdef" for char in review_id):
+                    raise ValueError("审核结果 ID 无效")
+                review_root = (output_dir / "revisions" / "vision-review").resolve()
+                review_dir = (review_root / review_id).resolve()
+                review_dir.relative_to(review_root)
+                saved_feedback = json.loads((review_dir / "vision_feedback.json").read_text(encoding="utf-8"))
+                if saved_feedback.get("source_structure_sha256") != structure_sha256.removeprefix("sha256:"):
+                    raise ValueError("审核结果与当前 Structure 不匹配")
+                if saved_feedback.get("review_id") != review_id:
+                    raise ValueError("审核结果 ID 不匹配")
+                render_id = str(saved_feedback.get("source_render_revision", ""))
+                if len(render_id) != 24 or any(char not in "0123456789abcdef" for char in render_id):
+                    raise ValueError("审核反馈的源视图 revision ID 无效")
+                render_manifest = json.loads(((review_root / render_id) / "manifest.json").read_text(encoding="utf-8"))
+                expected_render_id = hashlib.sha256((str(structure_path.resolve()) + _file_sha256(structure_path).removeprefix("sha256:")).encode("utf-8")).hexdigest()[:24]
+                if render_id != expected_render_id or _file_sha256(output_dir / "structure.json").removeprefix("sha256:") != render_manifest.get("source_structure_sha256"):
+                    raise ValueError("审核反馈关联的渲染 Structure 哈希不匹配")
+                if not saved_feedback.get("human_review"):
+                    raise ValueError("请先人工确认 finding 后再录入点提示")
+                raw_prompts = payload.get("prompts")
+                if not isinstance(raw_prompts, list) or not raw_prompts:
+                    raise ValueError("请提供至少一个人工选取的三维点提示")
+                valid_link_ids = {int(part["official_link_id"]) for part in structure.get("parts", []) if part.get("official_link_id") is not None}
+                metadata = json.loads((output_dir / "metadata.json").read_text(encoding="utf-8"))
+                orientation = metadata.get("mesh_orientation", {})
+                rotation = orientation.get("rotation_matrix")
+                if not isinstance(rotation, list) or len(rotation) != 3:
+                    raise ValueError("metadata 缺少可验证的模型坐标到输入坐标旋转矩阵")
+                import numpy as np
+                rotation_matrix = np.asarray(rotation, dtype=float)
+                if rotation_matrix.shape != (3, 3) or not np.isfinite(rotation_matrix).all() or not np.allclose(rotation_matrix.T @ rotation_matrix, np.eye(3), atol=1e-5):
+                    raise ValueError("输入坐标旋转矩阵无效")
+                source_mesh = output_dir / "input_mesh_original.glb"
+                canonical_to_model = np.asarray(ParticulateOutputAdapter._canonical_to_model_rotation(metadata), dtype=float)
+                if canonical_to_model.shape != (3, 3) or not np.isfinite(canonical_to_model).all():
+                    raise ValueError("Structure canonical-to-model 旋转矩阵无效")
+                unit, scale_to_mm, _ = ParticulateOutputAdapter._source_unit(source_mesh)
+                if scale_to_mm is None or scale_to_mm <= 0:
+                    raise ValueError("无法确定原始输入网格单位")
+                prompts = []
+                confirmed_indices = {int(value) for value in (saved_feedback.get("human_review") or {}).get("confirmed_finding_indices", [])}
+                for index, item in enumerate(raw_prompts):
+                    try:
+                        link_id = int(item.get("link_id", -1))
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(f"第 {index + 1} 个点提示 link ID 无效") from exc
+                    point_model_mm = np.asarray(item.get("point_model_mm", []), dtype=float)
+                    normal_model = np.asarray(item.get("normal_model", []), dtype=float)
+                    if link_id not in valid_link_ids or point_model_mm.shape != (3,) or normal_model.shape != (3,) or not np.isfinite(point_model_mm).all() or not np.isfinite(normal_model).all() or np.max(np.abs(point_model_mm)) > 1e7 or np.max(np.abs(normal_model)) > 1e6:
+                        raise ValueError(f"第 {index + 1} 个点提示无效")
+                    finding_index = item.get("finding_index")
+                    if not isinstance(finding_index, int) or isinstance(finding_index, bool) or finding_index not in confirmed_indices:
+                        raise ValueError(f"第 {index + 1} 个点提示必须关联到已人工确认的 finding")
+                    norm = float(np.linalg.norm(normal_model))
+                    if norm < 1e-8:
+                        raise ValueError(f"第 {index + 1} 个点提示法向量为零")
+                    # Preserve the explicit Structure model-local frame until the official
+                    # UI's point-prompt frame contract is independently verified.
+                    # Applying rotations here would otherwise silently misplace prompts.
+                    prompts.append({"finding_index": finding_index, "link_id": link_id, "point_model_mm": [round(float(v), 9) for v in point_model_mm], "normal_model": [round(float(v / norm), 9) for v in normal_model], "coordinate_frame": "structure_model_local_mm", "requires_official_ui_frame_conversion": True})
+                prompt_path = review_dir / "point_prompts.json"
+                existing_prompts = json.loads(prompt_path.read_text(encoding="utf-8")).get("prompts", []) if prompt_path.is_file() else []
+                point_by_finding = {int(item["finding_index"]): item for item in existing_prompts if isinstance(item.get("finding_index"), int)}
+                for item in prompts:
+                    point_by_finding[item["finding_index"]] = item
+                prompt_json = {"prompts": [point_by_finding[key] for key in sorted(point_by_finding)]}
+                prompt_event = {"event": "confirm_point_prompts", "reviewer": str((saved_feedback.get("human_review") or {}).get("reviewer", "local-user"))[:120], "prompts": [{"finding_index": item["finding_index"], "link_id": item["link_id"], "point_model_mm": item["point_model_mm"], "normal_model": item["normal_model"]} for item in prompts], "timestamp": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()}
+                prompt_text = json.dumps(prompt_json, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+                temp_prompt_path = review_dir / "point_prompts.json.tmp"
+                temp_prompt_path.write_text(prompt_text, encoding="utf-8")
+                temp_prompt_path.replace(prompt_path)
+                saved_feedback.setdefault("change_log", []).append(prompt_event)
+                feedback_tmp = review_dir / "vision_feedback.json.tmp"
+                feedback_tmp.write_text(json.dumps(saved_feedback, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+                feedback_tmp.replace(review_dir / "vision_feedback.json")
+                (review_dir / "instruct_particulate_prompt_package.json").unlink(missing_ok=True)
+                (review_dir / "review_audit.json").unlink(missing_ok=True)
+                return json_response(self, {"ok": True, "point_prompts": prompt_json, "unit": unit, "coordinate_note": "点提示保存在 Structure model-local mm 坐标。官方 UI 的点提示坐标契约尚未验证，禁止直接复制为 GLB 世界坐标或用于下一轮推理。", "path": str(prompt_path)})
             if self.path == "/api/motion/validate":
                 from ai4d.motion_intent import validate_motion_candidate_files
 
@@ -1508,12 +2599,21 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/moonraker/action":
                 return self.device_action(payload)
             return json_response(self, {"error": "未找到接口"}, 404)
-        except (OSError, ValueError, TypeError, RuntimeError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, TypeError, RuntimeError, KeyError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
             status = 502 if isinstance(exc, (RuntimeError, urllib.error.URLError, TimeoutError)) else 400
             return json_response(self, {"ok": False, "error": str(exc)}, status)
 
     def do_DELETE(self) -> None:  # noqa: N802
         parts = [part for part in urlparse(self.path).path.split("/") if part]
+        if len(parts) == 4 and parts[:3] == ["api", "planar", "assets"]:
+            asset_dir = _planar_asset_dir(parts[3])
+            if asset_dir is None:
+                return json_response(self, {"ok": False, "error": "找不到扁平化资产"}, 404)
+            try:
+                shutil.rmtree(asset_dir)
+            except OSError as exc:
+                return json_response(self, {"ok": False, "error": str(exc)}, 409)
+            return json_response(self, {"ok": True, "job_id": parts[3], "deleted": True})
         if len(parts) != 4 or parts[:3] != ["api", "correction", "jobs"]:
             return json_response(self, {"ok": False, "error": "修正任务删除 API 路径无效"}, 404)
         from urllib.parse import unquote
@@ -1533,13 +2633,13 @@ class Handler(BaseHTTPRequestHandler):
             return json_response(self, {"ok": False, "error": "缺少明确的设备动作确认。"}, 400)
         return json_response(self, {"ok": False, "error": "设备动作代理尚未开放，未发送任何 Moonraker 命令。"}, 501)
 
-    def serve_static(self) -> None:
-        relative = self.path.removeprefix("/") or "index.html"
+    def serve_static(self, relative_override: str | None = None) -> None:
+        relative = (relative_override if relative_override is not None else (urlparse(self.path).path.removeprefix("/") or "index.html"))
         if relative.startswith("api/") or ".." in Path(relative).parts:
             return json_response(self, {"error": "未找到资源"}, 404)
         path = STATIC / relative
         if not path.is_file():
-            path = STATIC / "index.html"
+            return json_response(self, {"error": "未找到资源"}, 404)
         content_type = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8"}.get(path.suffix, "application/octet-stream")
         body = path.read_bytes()
         self.send_response(200)

@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai4d.local/schemas/magnetization_field.schema.json",
+  "title": "AI4D Standardized Magnetization Field",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "source_mode",
+    "source_design_sha256",
+    "coordinate_system",
+    "constraint_mode",
+    "bed_transform",
+    "regions",
+    "compensation",
+    "safety_limits"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "source_mode": {
+      "type": "string",
+      "enum": ["planar_biomimetic_2_5d", "articulated_3d_particulate"]
+    },
+    "source_design_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "coordinate_system": {
+      "type": "string",
+      "const": "model_local_right_handed_z_up"
+    },
+    "constraint_mode": {
+      "type": "string",
+      "const": "z_axis_only"
+    },
+    "bed_transform": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["translate_xy_mm", "rotate_z_deg"],
+      "properties": {
+        "translate_xy_mm": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "rotate_z_deg": { "type": "number", "default": 0.0 },
+        "scale": { "type": "number", "exclusiveMinimum": 0, "default": 1.0 }
+      }
+    },
+    "regions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "extruder",
+          "polygon_xy_mm",
+          "z_min_mm",
+          "z_max_mm",
+          "polarity",
+          "intensity",
+          "pulse_ms"
+        ],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "extruder": { "type": "string", "enum": ["T0", "T1"] },
+          "polygon_xy_mm": {
+            "type": "array",
+            "minItems": 3,
+            "items": {
+              "type": "array",
+              "items": { "type": "number" },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          },
+          "z_min_mm": { "type": "number", "minimum": 0 },
+          "z_max_mm": { "type": "number", "exclusiveMinimum": 0 },
+          "active_layers": {
+            "oneOf": [
+              { "type": "string", "const": "all" },
+              { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1 }
+            ],
+            "default": "all"
+          },
+          "polarity": { "type": "integer", "enum": [-1, 1] },
+          "intensity": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
+          "pulse_ms": { "type": "integer", "minimum": 1, "maximum": 150 }
+        }
+      }
+    },
+    "compensation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["spatial_offset_mm", "temporal_offset_ms"],
+      "properties": {
+        "spatial_offset_mm": { "type": "number", "minimum": -20.0, "maximum": 20.0 },
+        "temporal_offset_ms": { "type": "number", "minimum": -500.0, "maximum": 500.0 }
+      }
+    },
+    "safety_limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_intensity", "max_pulse_ms", "max_duty_cycle"],
+      "properties": {
+        "max_intensity": { "type": "number", "exclusiveMinimum": 0, "maximum": 1.0 },
+        "max_pulse_ms": { "type": "integer", "minimum": 1, "maximum": 150 },
+        "max_duty_cycle": { "type": "number", "exclusiveMinimum": 0, "maximum": 0.5 }
+      }
+    }
+  }
+}

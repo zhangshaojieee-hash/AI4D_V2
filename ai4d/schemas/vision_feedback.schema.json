@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai4d.local/schemas/vision-feedback.schema.json",
+  "title": "AI4D Inference Vision Feedback",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "summary", "findings", "unresolved_questions"],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "summary": { "type": "string" },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "part_ids", "joint_id", "views", "observation", "confidence", "suggested_action", "point_prompt"],
+        "properties": {
+          "kind": { "enum": ["segmentation_merge", "segmentation_split", "segmentation_mislabel", "missing_part", "wrong_parent_child", "wrong_joint_type", "axis_direction_suspect", "axis_origin_suspect", "uncertain"] },
+          "part_ids": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+          "joint_id": { "type": ["string", "null"] },
+          "views": { "type": "array", "items": { "enum": ["front", "back", "left", "right", "top", "bottom"] }, "uniqueItems": true },
+          "observation": { "type": "string", "minLength": 1 },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+          "suggested_action": { "type": "string" },
+          "point_prompt": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["link_id", "point_mm", "normal"],
+            "properties": {
+              "link_id": { "type": "integer", "minimum": 0 },
+              "point_mm": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+              "normal": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }
+            }
+          }
+        }
+      }
+    },
+    "unresolved_questions": { "type": "array", "items": { "type": "string" } }
+  }
+}

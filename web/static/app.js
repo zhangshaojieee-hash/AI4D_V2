@@ -1,5 +1,6 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
+let lastTaskPayload = null;
 
 const viewTitles = { overview: '工作台总览', model: '模型工作台', gcode: 'G-code 查看', printer: 'Klipper 控制', settings: '模型 API 设置', service: 'Web 服务管理' };
 
@@ -16,7 +17,7 @@ function arrangeModelPipeline() {
   const heading = document.createElement('div');
   heading.className = 'stage-heading';
   const intro = document.createElement('div');
-  intro.innerHTML = '<span class="eyebrow">STAGE 02 / STRUCTURE CORRECTION</span><h2>完整结构修正</h2><p class="muted">先生成并审阅整套枢轴与轴线修正候选，完成候选审批后再进入 MotionIntent。</p>';
+  intro.innerHTML = '<span class="eyebrow">STAGE 02</span><h2>结构修正</h2>';
   const badge = document.createElement('span');
   badge.id = 'structure-correction-stage-state';
   badge.className = 'tag amber-tag';
@@ -28,7 +29,7 @@ function arrangeModelPipeline() {
   const helper = document.createElement('details');
   helper.className = 'suggestion-helper';
   const summary = document.createElement('summary');
-  summary.innerHTML = '<span><strong>可选：模型辅助检查</strong><small>只返回待审核的建议草稿，不运行正式修正器，也不创建可审批的派生修订；正式修正与审批请使用上方批量修正任务。</small></span><span class="tag gray-tag">非必经步骤</span>';
+  summary.innerHTML = '<span><strong>模型辅助检查</strong><small>可选：生成一份建议草稿</small></span><span class="tag gray-tag">可选</span>';
   helper.append(summary);
   helper.append(suggestion);
   stage.append(helper);
@@ -44,7 +45,7 @@ function arrangeModelPipeline() {
   const motionHeading = document.createElement('div');
   motionHeading.className = 'stage-heading';
   const motionIntro = document.createElement('div');
-  motionIntro.innerHTML = '<span class="eyebrow">STAGE 03 / MOTION INTENT</span><h2>运动意图候选与离线验证</h2><p class="muted">结构修正候选完成审核后，针对派生 Structure 编写并验证 MotionIntent。</p>';
+  motionIntro.innerHTML = '<span class="eyebrow">STAGE 03</span><h2>运动意图</h2>';
   const motionState = document.createElement('span');
   motionState.id = 'motion-stage-state';
   motionState.className = 'tag gray-tag';
@@ -53,22 +54,77 @@ function arrangeModelPipeline() {
   motionStage.append(motionHeading, motion);
   stage.after(motionStage);
 
-  const stepper = document.createElement('nav');
+  const stepper = document.createElement('details');
   stepper.className = 'workbench-stepper';
-  stepper.setAttribute('aria-label', '模型处理步骤');
-  for (const [index, label] of ['官方推理与结构审核', '完整结构修正与候选审核', 'MotionIntent 与离线验证'].entries()) {
+  stepper.open = true;
+  const stepSummary = document.createElement('summary');
+  stepSummary.innerHTML = '<span><strong>工作流程</strong><small>推理与审核 → 结构修正 → 运动意图</small></span><span class="tag gray-tag">三步</span>';
+  stepper.append(stepSummary);
+  const links = document.createElement('nav');
+  links.setAttribute('aria-label', '模型处理步骤');
+  const stepLabels = ['推理与审核', '结构修正', '运动意图'];
+  for (const [index, label] of stepLabels.entries()) {
     const item = document.createElement('a');
-    item.className = `workbench-step${index === 0 ? ' active' : ''}`;
-    item.href = index === 0 ? '#view-model' : index === 1 ? '#structure-correction-stage' : '#motion-intent-stage';
-    item.innerHTML = `<b>0${index + 1}</b> ${label}`;
+    item.className = 'workbench-step';
+      item.href = index === 0 ? '#inference-review-stage' : index === 1 ? '#structure-correction-stage' : '#motion-intent-stage';
+    item.innerHTML = `<b>0${index + 1}</b><span>${label}</span>`;
+    if (index === 0) item.setAttribute('aria-current', 'step');
     item.addEventListener('click', (event) => {
       event.preventDefault();
-      (index === 0 ? modelView : index === 1 ? stage : motionStage).scrollIntoView({ behavior: 'smooth', block: 'start' });
-      $$('.workbench-step').forEach((step, stepIndex) => step.classList.toggle('active', stepIndex === index));
+      (index === 0 ? inferenceStage : index === 1 ? stage : motionStage).scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const nextCurrent = index === 1 && motionStage.classList.contains('stage-locked') ? 1 : index;
+      links.querySelectorAll('.workbench-step').forEach((step, stepIndex) => {
+        if (stepIndex === nextCurrent) step.setAttribute('aria-current', 'step');
+        else step.removeAttribute('aria-current');
+      });
     });
-    stepper.append(item);
+    links.append(item);
   }
+  stepper.append(links);
   modelView.querySelector('.section-heading').after(stepper);
+
+  const inferenceStage = document.createElement('section');
+  inferenceStage.id = 'inference-review-stage';
+  inferenceStage.className = 'workbench-stage inference-review-stage';
+  inferenceStage.dataset.workbenchStage = '1';
+  const inferenceHeading = document.createElement('div');
+  inferenceHeading.className = 'stage-heading';
+  const inferenceIntro = document.createElement('div');
+  inferenceIntro.innerHTML = '<span class="eyebrow">STAGE 01</span><h2>推理与审核</h2>';
+  const inferenceState = document.createElement('span');
+  inferenceState.id = 'inference-stage-state';
+  inferenceState.className = 'tag amber-tag';
+  inferenceState.textContent = '等待官方推理';
+  inferenceHeading.append(inferenceIntro, inferenceState);
+  inferenceStage.append(inferenceHeading);
+  stepper.after(inferenceStage);
+
+  const workbenchGrid = modelView.querySelector('.workbench-grid');
+  const visionReview = modelView.querySelector('.vision-review-panel');
+  if (workbenchGrid) inferenceStage.append(workbenchGrid);
+  if (visionReview) inferenceStage.append(visionReview);
+
+  const updatePipeline = () => {
+    const task = lastTaskPayload;
+    const taskReady = task?.state === 'ready';
+    const structure = task?.structure;
+    const reviewComplete = structure?.review?.status === 'approved_for_planning';
+    const acceptedRevision = !motionStage.classList.contains('stage-locked');
+    const currentIndex = !taskReady || !reviewComplete ? 0 : acceptedRevision ? 2 : 1;
+    badge.textContent = taskReady ? (reviewComplete ? '结构审核已通过' : '等待结构审核') : '等待推理导入';
+    inferenceState.textContent = taskReady ? (reviewComplete ? '结构审核已通过' : '待完成人工审核') : '等待官方推理';
+    inferenceState.className = `tag ${reviewComplete ? 'green-tag' : 'amber-tag'}`;
+    motionState.textContent = acceptedRevision ? '结构修正已接受 · 可继续' : '等待结构修正审核';
+    motionState.className = `tag ${acceptedRevision ? 'green-tag' : 'gray-tag'}`;
+    links.querySelectorAll('.workbench-step').forEach((step, index) => {
+      if (index === currentIndex) step.setAttribute('aria-current', 'step');
+      else step.removeAttribute('aria-current');
+    });
+  };
+  const observer = new MutationObserver(updatePipeline);
+  observer.observe(motionStage, { attributes: true, attributeFilter: ['class'] });
+  document.addEventListener('ai4d:inference-task-updated', updatePipeline);
+  updatePipeline();
 }
 
 function showView(name) {
@@ -212,7 +268,6 @@ $('#confirm-structure-review').addEventListener('click', async () => {
 
 let lastInferenceTaskId = '';
 let lastImportedTaskId = '';
-let lastTaskPayload = null;
 let lastCorrectionCandidate = null;
 const pendingModelViewerUrls = new Map();
 
@@ -425,6 +480,7 @@ async function pollInferenceCompletion(force = false) {
       return;
     }
     lastTaskPayload = task;
+    document.dispatchEvent(new Event('ai4d:inference-task-updated'));
     $('#current-task-name').textContent = task.output_dir.split('/').filter(Boolean).at(-1) || 'Instruct-Particulate 推理';
     $('#current-task-updated').textContent = `最近推理：${formatTaskTime(task.created_at)}`;
     $('#current-structure-status').textContent = task.state === 'ready' ? '结构已导入' : task.state === 'error' ? '导入失败' : '处理中';
@@ -630,8 +686,10 @@ async function renderCorrectionJobDetail(job) {
   heading.append(title);
   root.append(heading);
 
-  const promptPanel = document.createElement('section');
+  const promptPanel = document.createElement('details');
   promptPanel.className = 'correction-prompt-panel';
+  const promptSummary = document.createElement('summary');
+  promptSummary.textContent = '查看人工审核摘要';
   const promptHeading = document.createElement('h4');
   promptHeading.textContent = '人工审核摘要（不是模型 Prompt）';
   const promptBody = document.createElement('pre');
@@ -639,7 +697,7 @@ async function renderCorrectionJobDetail(job) {
   const executionNote = document.createElement('small');
   executionNote.className = 'correction-execution-note';
   executionNote.textContent = `执行器：${result.fixer?.name || 'infer-result-fixer'}（本地确定性几何审计/修正；不调用视觉模型 API，不产生模型 API 用量）。任务开始：${job.started_at || job.created_at || '未知'}`;
-  promptPanel.append(promptHeading, promptBody, executionNote);
+  promptPanel.append(promptSummary, promptHeading, promptBody, executionNote);
   root.append(promptPanel);
 
   const artifacts = result.artifacts || {};
@@ -718,13 +776,15 @@ async function renderCorrectionJobDetail(job) {
     : '修正器没有改动关节几何；请检查审计报告及人工审核记录。';
   root.append(changeBox);
   const reports = document.createElement('pre');
-  const candidatePanel = document.createElement('section');
+  const candidatePanel = document.createElement('details');
   candidatePanel.className = 'correction-candidate-panel';
+  const candidateSummary = document.createElement('summary');
+  candidateSummary.textContent = '查看 Structure 候选 JSON';
   const candidateHeading = document.createElement('h4');
   candidateHeading.textContent = '修正后的 Structure 候选';
   const candidateBody = document.createElement('pre');
   candidateBody.textContent = JSON.stringify(result.candidate, null, 2);
-  candidatePanel.append(candidateHeading, candidateBody);
+  candidatePanel.append(candidateSummary, candidateHeading, candidateBody);
   root.append(candidatePanel);
   const reportDetails = document.createElement('details');
   const reportSummary = document.createElement('summary');
@@ -732,6 +792,13 @@ async function renderCorrectionJobDetail(job) {
   reports.textContent = JSON.stringify({ audit: result.audit, fix: result.fix, independent_binary_verifier: verification, source: result.source, fixer: result.fixer }, null, 2);
   reportDetails.append(reportSummary, reports);
   root.append(reportDetails);
+  const detailGroups = root.querySelectorAll('.correction-prompt-panel, .correction-candidate-panel, .correction-job-detail > details');
+  detailGroups.forEach((group) => {
+    group.open = false;
+    group.addEventListener('toggle', () => {
+      if (group.open) detailGroups.forEach((other) => { if (other !== group) other.open = false; });
+    });
+  });
 
   const approval = result.approval || {};
   if (approval.status !== 'candidate') {

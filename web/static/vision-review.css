@@ -1,0 +1,26 @@
+.vision-review-panel { margin: 1.25rem 0; }
+.vision-review-panel > summary { list-style: none; }
+.vision-review-panel > summary::-webkit-details-marker { display: none; }
+.vision-review-panel .vision-review-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.vision-review-panel .vision-review-controls .suggestion-actions { grid-column: 1 / -1; }
+.vision-review-controls { display: grid; gap: .85rem; margin: 1rem 0; }
+.vision-review-controls > label { display: grid; gap: .4rem; color: var(--muted, #aab3c2); }
+.vision-review-controls input, .vision-review-controls textarea { width: 100%; }
+.vision-review-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .8rem; margin: 1rem 0; }
+.vision-review-legend { display: flex; flex-wrap: wrap; gap: .5rem .9rem; margin: .25rem 0 1rem; }
+.vision-review-legend > span { display: inline-flex; align-items: center; gap: .4rem; font-size: .82rem; }
+.vision-review-legend i { width: .8rem; height: .8rem; border: 1px solid #667085; border-radius: .2rem; }
+.vision-view-card { min-width: 0; margin: 0; padding: .5rem; border: 1px solid #1F2937; border-radius: .5rem; background: #111827; }
+.vision-view-card figcaption { padding: .25rem .25rem .5rem; text-transform: capitalize; font-weight: 650; }
+.vision-view-card img { display: block; width: 100%; aspect-ratio: 1; object-fit: contain; background: #e9edf1; border-radius: .4rem; }
+.vision-review-findings { display: grid; gap: .65rem; }
+.vision-finding { padding: .85rem; border: 1px solid var(--border, #30394a); border-radius: .65rem; }
+.vision-finding label { display: flex; align-items: flex-start; gap: .55rem; }
+.vision-finding p { margin: .55rem 0; white-space: pre-wrap; }
+.vision-finding textarea { width: 100%; margin: .45rem 0; }
+.vision-finding small { color: var(--muted, #aab3c2); }
+.vision-finding > label:not(:first-child) { display: grid; gap: .35rem; margin-top: .55rem; font-size: .86rem; }
+.vision-finding input[type="text"], .vision-finding input:not([type]) { width: min(100%, 34rem); }
+.button-link { display: inline-flex; align-items: center; justify-content: center; padding: .55rem .8rem; border-radius: .5rem; text-decoration: none; }
+@media (max-width: 760px) { .vision-review-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 520px) { .vision-review-grid { grid-template-columns: minmax(0, 1fr); } }

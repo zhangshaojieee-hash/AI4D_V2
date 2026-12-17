@@ -104,6 +104,7 @@ Clicking `生成充磁候选` requires `human_review.json` to have status
 result is written as `magnetization_candidates.json`; it is a review artifact,
 not a device command.
 
+
 ## Legacy 7862 Wrapper
 
 ## End-to-end inference result correction

@@ -10,7 +10,8 @@ from web import app
 
 
 @pytest.fixture
-def web_server():
+def web_server(tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "USER_SETTINGS_FILE", tmp_path / "user_settings.json")
     server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -422,7 +423,8 @@ def test_model_test_returns_upstream_http_error_as_json(web_server, monkeypatch)
     assert "HTTP 401" in error.value.read().decode()
 
 
-def test_model_request_reports_network_failure(monkeypatch):
+def test_model_request_reports_network_failure(monkeypatch, tmp_path):
+    monkeypatch.setattr(app, "USER_SETTINGS_FILE", tmp_path / "user_settings.json")
     with app.MODEL_CONFIG_LOCK:
         app.MODEL_CONFIG.update({"base_url": "https://api.example.test/v1", "model": "m", "api_key": "test"})
 
@@ -434,7 +436,8 @@ def test_model_request_reports_network_failure(monkeypatch):
         app._model_request("chat/completions", payload={"model": "m"})
 
 
-def test_model_request_uses_standard_proxy_environment(monkeypatch):
+def test_model_request_uses_standard_proxy_environment(monkeypatch, tmp_path):
+    monkeypatch.setattr(app, "USER_SETTINGS_FILE", tmp_path / "user_settings.json")
     captured = {}
 
     class FakeResponse:

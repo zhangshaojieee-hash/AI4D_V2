@@ -14,6 +14,80 @@
   border-top: 1px solid var(--line);
 }
 
+.correction-job-list {
+  max-height: 148px;
+  padding: 4px;
+  border: 1px solid #303a43;
+  border-radius: 8px;
+  background: #141a1f;
+}
+
+.correction-job-item {
+  padding: 11px 13px;
+  border-color: transparent;
+  background: #1b232a;
+}
+
+.correction-job-item:hover,
+.correction-job-item[aria-current="true"] {
+  border-color: #507968;
+  background: #202d2a;
+}
+
+.correction-job-detail {
+  margin-top: 10px;
+}
+
+.correction-prompt-panel,
+.correction-candidate-panel {
+  margin: 10px 0;
+  padding: 12px 14px;
+  border-color: #303a43;
+  border-radius: 8px;
+  background: #151b20;
+}
+
+.correction-prompt-panel pre,
+.correction-candidate-panel pre {
+  max-height: 220px;
+}
+
+.correction-job-detail > details {
+  padding: 0 12px;
+  border: 1px solid #303a43;
+  border-radius: 8px;
+  background: #151b20;
+}
+
+.correction-job-detail > details > summary {
+  padding: 12px 0;
+  color: #dce5ea;
+  cursor: pointer;
+}
+
+.correction-job-detail > details[open] > summary {
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.correction-job-detail > details pre {
+  max-height: 240px;
+  margin: 0 0 12px;
+}
+
+#correction-job-detail > .visual-compare {
+  gap: 10px;
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid #303a43;
+  border-radius: 9px;
+  background: #141a1f;
+}
+
+.correction-job-detail .visual-slot {
+  height: clamp(180px, 20vw, 280px);
+}
+
 .visual-compare {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -172,15 +246,86 @@
 }
 
 .workbench-stepper {
-  position: sticky;
-  top: 0;
+  position: relative;
   z-index: 5;
+  margin: 12px 0 22px;
+  padding: 9px 12px;
+  border: 1px solid #303a43;
+  border-radius: 9px;
+  color: #e9eef5;
+  background: #111827;
+  box-shadow: none;
+}
+
+.workbench-stepper > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 0;
+  cursor: pointer;
+  list-style: none;
+}
+
+.workbench-stepper > summary::-webkit-details-marker {
+  display: none;
+}
+
+.workbench-stepper > summary > span:first-child {
+  display: none;
+}
+
+.workbench-stepper nav {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin: 0 0 24px;
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  background: #171d22;
+  align-items: center;
+}
+
+.workbench-stepper .workbench-step {
+  position: relative;
+  min-height: 38px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 6px;
+  white-space: nowrap;
+  color: #8f9ba6;
+}
+
+.workbench-stepper .workbench-step:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: -5px;
+  width: 10px;
+  border-top: 1px solid #46535e;
+}
+
+.workbench-stepper .workbench-step span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.workbench-stepper .workbench-step:hover,
+.workbench-stepper .workbench-step[aria-current="step"] {
+  color: #e9eef5;
+  background: #25332f;
+}
+
+.workbench-stepper .workbench-step b {
+  display: grid;
+  flex: 0 0 24px;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid #46535e;
+  border-radius: 50%;
+  font-size: 11px;
+}
+
+.workbench-stepper .workbench-step[aria-current="step"] b {
+  border-color: #71b49d;
+  color: #9de0c3;
+  background: #1d3b32;
 }
 
 #view-model > .section-heading {
@@ -234,14 +379,15 @@
 .correction-workflow-intro {
   display: grid;
   gap: 5px;
-  margin: 14px 0;
-  padding: 12px 14px;
+  margin: 10px 0;
+  padding: 9px 12px;
   border-left: 3px solid var(--accent, #46c998);
   background: var(--surface-muted, rgba(127, 139, 153, 0.06));
 }
 
 .correction-workflow-intro small {
   color: var(--muted, #667085);
+  line-height: 1.45;
 }
 
 .correction-prompt-preview {
@@ -313,6 +459,21 @@
   margin: 0 0 8px;
 }
 
+.correction-prompt-panel > summary,
+.correction-candidate-panel > summary {
+  color: #dce5ea;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.correction-prompt-panel[open] > summary,
+.correction-candidate-panel[open] > summary {
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
 .correction-prompt-panel pre,
 .correction-candidate-panel pre {
   max-height: 360px;
@@ -346,19 +507,17 @@
   font-size: 13px;
 }
 
-.workbench-step.active {
-  color: #f1f5f7;
-  box-shadow: inset 0 -2px #6c9b8d;
-}
-
 .workbench-stage {
   display: grid;
-  gap: 14px;
+  gap: 16px;
   min-width: 0;
-  margin: 24px 0 32px;
-  padding-top: 18px;
-  border-top: 1px solid var(--line);
-  scroll-margin-top: 76px;
+  margin: 22px 0 30px;
+  padding: 18px;
+  border: 1px solid #2d3740;
+  border-radius: 12px;
+  background: #111827;
+  box-shadow: none;
+  scroll-margin-top: 22px;
 }
 
 .stage-heading {
@@ -369,8 +528,9 @@
 }
 
 .stage-heading h2 {
-  margin: 4px 0 6px;
-  font-size: 21px;
+  margin: 3px 0 0;
+  font-size: 20px;
+  letter-spacing: -.02em;
 }
 
 .stage-heading p {
@@ -382,17 +542,46 @@
   margin: 0;
 }
 
+.structure-correction-stage > .batch-correction-panel {
+  padding: 18px;
+  border-color: #38434c;
+  border-radius: 10px;
+  background: #1a2229;
+}
+
+.structure-correction-stage > .batch-correction-panel > .panel-title h3 {
+  font-size: 17px;
+}
+
+.structure-correction-stage > .batch-correction-panel > .panel-title small {
+  max-width: 680px;
+  line-height: 1.5;
+}
+
 .motion-stage .motion-panel {
   margin: 0;
 }
 
 .motion-stage.stage-locked .motion-panel {
-  opacity: 0.62;
+  border-color: #343a3f;
+  background: #151a1e;
 }
 
 .motion-stage.stage-locked .motion-panel input,
 .motion-stage.stage-locked .motion-panel button {
   cursor: not-allowed;
+}
+
+.motion-stage.stage-locked > .stage-heading::after {
+  content: "完成结构候选审核后开放";
+  margin-left: auto;
+  padding: 6px 10px;
+  border: 1px solid #48443b;
+  border-radius: 999px;
+  color: #d3b77c;
+  background: #2a261e;
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .batch-correction-controls {
@@ -520,13 +709,110 @@
 .demo-panel iframe {
   display: block;
   width: 100%;
-  height: clamp(680px, calc(100vh - 220px), 1040px) !important;
-  min-height: 600px;
+  height: clamp(540px, calc(100vh - 240px), 820px) !important;
+  min-height: 0;
   max-width: 100%;
   overflow: auto;
   border: 1px solid var(--line);
   border-radius: 5px;
   background: #101419;
+}
+
+.workbench-disclosure > summary,
+.workbench-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.workbench-disclosure > summary::-webkit-details-marker,
+.workbench-summary::-webkit-details-marker {
+  display: none;
+}
+
+.workbench-disclosure > summary > span,
+.workbench-summary > span:first-child {
+  display: grid;
+  gap: 4px;
+}
+
+.workbench-disclosure > summary:focus-visible,
+.workbench-summary:focus-visible,
+.workbench-stepper > summary:focus-visible {
+  outline: 2px solid var(--focus, #89c7b4);
+  outline-offset: 3px;
+}
+
+.workbench-disclosure > summary strong,
+.workbench-summary strong {
+  color: #e9eef5;
+  font-size: 14px;
+}
+
+.workbench-disclosure > summary small,
+.workbench-summary small {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.demo-panel > .workbench-disclosure > summary {
+  min-height: 48px;
+}
+
+.demo-panel > .workbench-disclosure[open] > summary {
+  margin-bottom: 12px;
+}
+
+.compact-disclosure {
+  margin-top: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.compact-disclosure[open] > summary {
+  margin-bottom: 12px;
+}
+
+.compact-disclosure .checks {
+  margin: 10px 0 14px;
+}
+
+.vision-review-panel {
+  margin: 14px 0;
+}
+
+.vision-review-panel > .workbench-summary {
+  padding: 2px 0;
+}
+
+.vision-review-panel[open] > .workbench-summary {
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+.vision-review-panel > .panel-title {
+  margin: 14px 0 8px;
+}
+
+.vision-review-panel .vision-review-controls {
+  margin: 12px 0;
+}
+
+.motion-stage .motion-panel {
+  padding: 16px 18px;
+}
+
+.motion-stage .motion-grid {
+  gap: 12px;
+}
+
+.motion-stage .motion-panel[open] > .workbench-summary {
+  margin-bottom: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
 }
 
 .adapter-panel {
@@ -570,21 +856,22 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .demo-panel iframe {
-    height: clamp(620px, 82vh, 980px) !important;
-  }
-
   .visual-compare:not(.six-visuals) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .visual-compare.six-visuals {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 900px) {
   .metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .vision-review-grid,
+  .visual-compare.six-visuals {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
@@ -643,8 +930,8 @@
   }
 
   .demo-panel iframe {
-    height: 78vh !important;
-    min-height: 560px;
+    height: 70vh !important;
+    min-height: 420px;
   }
 
   .visual-compare,
@@ -653,7 +940,7 @@
   }
 
   .visual-compare.six-visuals {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .correction-job-detail .visual-compare {
@@ -664,23 +951,31 @@
     grid-template-columns: minmax(0, 1fr) auto;
   }
 
-  .workbench-stepper {
-    position: static;
-    grid-template-columns: minmax(0, 1fr);
+  .workbench-stepper { width: 100%; }
+
+  .workbench-stepper nav {
+    grid-template-columns: repeat(3, minmax(112px, 1fr));
+    overflow-x: auto;
   }
 
-  .workbench-step {
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
+  .workbench-stage {
+    gap: 12px;
+    padding: 12px;
   }
 
-  .workbench-step:last-child {
-    border-bottom: 0;
+  .structure-correction-stage > .batch-correction-panel {
+    padding: 13px;
   }
 
-  .stage-heading {
-    flex-direction: column;
-    gap: 10px;
+  .workbench-stepper > summary,
+  .workbench-summary {
+    align-items: flex-start;
+  }
+
+  .stage-heading { flex-direction: column; gap: 8px; }
+
+  .motion-stage.stage-locked > .stage-heading::after {
+    margin-left: 0;
   }
 
   .batch-correction-controls label {

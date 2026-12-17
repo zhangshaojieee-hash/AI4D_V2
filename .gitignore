@@ -1,3 +1,5 @@
+# Windows download metadata
+*:Zone.Identifier
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -6,10 +8,16 @@ __pycache__/
 .cache/
 .env
 .env.*
+config/user_settings.json
+*.key
 *.log
 
 # Local inference outputs and runtime state
 data/
+outputs/
+jobs/
+tmp/
+temp/
 runs/*
 !runs/*.md
 !runs/*/*.md
