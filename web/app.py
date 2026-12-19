@@ -1415,11 +1415,49 @@ class Handler(BaseHTTPRequestHandler):
             return json_response(self, {"ok": True, "presets": presets})
         if request_path == "/api/planar/assets":
             return json_response(self, {"ok": True, "assets": _planar_assets()})
-        download_match = __import__("re").fullmatch(r"/api/planar/download/([A-Za-z0-9_-]+)", request_path)
+        if request_path == "/api/planar/slice-history":
+            records = []
+            runs_root = PROJECT_ROOT / "runs"
+            if runs_root.is_dir():
+                for history_path in runs_root.glob("*/slice_history.jsonl"):
+                    job_id = history_path.parent.name
+                    if not __import__("re").fullmatch(r"[A-Za-z0-9_-]+", job_id):
+                        continue
+                    for line in history_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                        try:
+                            record = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        record["download_url"] = f"/api/planar/download/{job_id}/{record.get('gcode')}" if record.get("safety_report", {}).get("passed") else None
+                        try:
+                            design = json.loads((history_path.parent / "planar_design.json").read_text(encoding="utf-8"))
+                            record["model_name"] = design.get("semantic", {}).get("name", job_id)
+                            record["planar_design"] = design
+                        except (OSError, json.JSONDecodeError):
+                            record["model_name"] = job_id
+                        records.append(record)
+            records.sort(key=lambda record: record.get("created_at", ""), reverse=True)
+            return json_response(self, {"ok": True, "records": records[:200]})
+        download_match = __import__("re").fullmatch(r"/api/planar/download/([A-Za-z0-9_-]+)(?:/([A-Za-z0-9_.-]+))?", request_path)
         if download_match:
-            asset_dir = _planar_asset_dir(download_match.group(1))
-            gcode_path = asset_dir / "magnetized.gcode" if asset_dir else None
-            if not gcode_path or not gcode_path.is_file():
+            job_id, version_name = download_match.groups()
+            asset_dir = _planar_asset_dir(job_id)
+            try:
+                if version_name and asset_dir:
+                    gcode_path = (asset_dir / version_name).resolve()
+                    if gcode_path.parent != asset_dir.resolve() or not version_name.startswith("magnetized_"):
+                        raise ValueError("无效的历史 G-code 文件名")
+                    history_path = asset_dir / "slice_history.jsonl"
+                    entries = [json.loads(line) for line in history_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                    record = next((entry for entry in reversed(entries) if entry.get("gcode") == version_name), {})
+                else:
+                    gcode_path = asset_dir / "magnetized.gcode" if asset_dir else None
+                    record_path = asset_dir / "slice_inject.json" if asset_dir else None
+                    record = json.loads(record_path.read_text(encoding="utf-8")) if record_path else {}
+            except (OSError, json.JSONDecodeError):
+                record = {}
+                gcode_path = None
+            if not gcode_path or not gcode_path.is_file() or not record.get("safety_report", {}).get("passed") or record.get("gcode_sha256") != hashlib.sha256(gcode_path.read_bytes()).hexdigest():
                 return json_response(self, {"ok": False, "error": "未找到已通过安全校验的 G-code"}, 404)
             self.send_response(200)
             self.send_header("Content-Type", "text/x-gcode; charset=utf-8")
@@ -1896,6 +1934,15 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(center, list) or len(center) != 2:
                         raise ValueError("热床中心必须包含 X/Y 两个数值")
                     slice_config = {"layer_height_mm": float(payload.get("layer_height_mm", 0.3)), "nozzle_diameter_mm": float(payload.get("nozzle_diameter_mm", 0.6)), "bed_center_xy_mm": [float(center[0]), float(center[1])], "spatial_offset_mm": float(payload.get("spatial_offset_mm", 0)), "temporal_offset_ms": float(payload.get("temporal_offset_ms", 0)), "printer_profile": str(payload.get("printer_profile", "")), "filament_profile": str(payload.get("filament_profile", "")), "print_profile": str(payload.get("print_profile", ""))}
+                    if not all(math.isfinite(value) for value in (slice_config["layer_height_mm"], slice_config["nozzle_diameter_mm"], *slice_config["bed_center_xy_mm"], slice_config["spatial_offset_mm"], slice_config["temporal_offset_ms"])):
+                        raise ValueError("切片与补偿参数必须为有限数值")
+                    if not 0.1 <= slice_config["layer_height_mm"] <= 0.6 or not 0.2 <= slice_config["nozzle_diameter_mm"] <= 1.2:
+                        raise ValueError("层高需在 0.1–0.6 mm，喷嘴需在 0.2–1.2 mm")
+                    if any(value < 0 or value > 500 for value in slice_config["bed_center_xy_mm"]):
+                        raise ValueError("热床中心 X/Y 需在 0–500 mm")
+                    if abs(slice_config["spatial_offset_mm"]) > 20 or abs(slice_config["temporal_offset_ms"]) > 500:
+                        raise ValueError("空间补偿范围为 ±20 mm，时间补偿范围为 ±500 ms")
+                    slice_config["idex"] = bool(payload.get("idex", False))
                     record_path = asset_dir / "slice_inject.json"
                     if record_path.exists():
                         previous = json.loads(record_path.read_text(encoding="utf-8"))
@@ -1907,14 +1954,22 @@ class Handler(BaseHTTPRequestHandler):
                     stl_t0, stl_t1 = asset_dir / "part_T0.stl", asset_dir / "part_T1.stl"
                     if not stl_t0.is_file():
                         return json_response(self, {"ok": False, "error": "编译资产缺少 part_T0.stl"}, 400)
-                    profile = SliceProfile(slice_config["layer_height_mm"], tuple(slice_config["bed_center_xy_mm"]), slice_config["nozzle_diameter_mm"], slice_config["printer_profile"], slice_config["filament_profile"], slice_config["print_profile"])
+                    if slice_config["idex"] and not stl_t1.is_file():
+                        return json_response(self, {"ok": False, "error": "已启用 IDEX 双喷头，但资产缺少 part_T1.stl"}, 400)
+                    profile = SliceProfile(slice_config["layer_height_mm"], tuple(slice_config["bed_center_xy_mm"]), slice_config["nozzle_diameter_mm"], slice_config["printer_profile"], slice_config["filament_profile"], slice_config["print_profile"], slice_config["idex"])
                     raw_path = asset_dir / "sliced.gcode"
                     slice_stl_to_gcode(stl_t0, stl_t1 if stl_t1.is_file() else None, profile, raw_path)
                     injection = inject_magnetization(raw_path, mag_field, asset_dir / "magnetized.gcode", mag_field["compensation"])
                     raw_path.unlink(missing_ok=True)
-                    record = {"job_id": job_id, "gcode": injection.output_gcode.name, "preview": injection.preview_path.name, "safety_report": injection.safety_report, "statistics": injection.preview["statistics"], "slice_config": slice_config, "created_at": __import__("datetime").datetime.now().astimezone().isoformat()}
+                    created_at = __import__("datetime").datetime.now().astimezone().isoformat()
+                    version_name = "magnetized_" + __import__("datetime").datetime.now().strftime("%Y%m%dT%H%M%S%f") + ".gcode"
+                    version_path = asset_dir / version_name
+                    shutil.copy2(injection.output_gcode, version_path)
+                    record = {"job_id": job_id, "gcode": version_name, "gcode_sha256": hashlib.sha256(version_path.read_bytes()).hexdigest(), "preview": injection.preview_path.name, "safety_report": injection.safety_report, "statistics": injection.preview["statistics"], "slice_config": slice_config, "created_at": created_at}
                     (asset_dir / "slice_inject.json").write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                    return json_response(self, {"ok": True, **record, "download_url": f"/api/planar/download/{job_id}", "preview": injection.preview}, 201)
+                    with (asset_dir / "slice_history.jsonl").open("a", encoding="utf-8") as history:
+                        history.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    return json_response(self, {"ok": True, **record, "download_url": f"/api/planar/download/{job_id}/{version_name}", "preview": injection.preview}, 201)
                 except SlicerNotFoundError as exc:
                     (asset_dir / "sliced.gcode").unlink(missing_ok=True)
                     (asset_dir / "magnetized.gcode").unlink(missing_ok=True)
@@ -1945,6 +2000,8 @@ class Handler(BaseHTTPRequestHandler):
                     path = asset_dir / "magnetized.gcode"
                     if not path.is_file():
                         return json_response(self, {"ok": False, "error": "安全校验后的 G-code 文件不存在"}, 400)
+                    if record.get("gcode_sha256") != hashlib.sha256(path.read_bytes()).hexdigest():
+                        return json_response(self, {"ok": False, "error": "G-code 与持久化安全报告不匹配，禁止下发；请重新切片"}, 400)
                     import uuid as _uuid
                     boundary = "----AI4D" + _uuid.uuid4().hex
                     body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{job_id}.gcode\"\r\nContent-Type: text/plain\r\n\r\n").encode() + path.read_bytes() + f"\r\n--{boundary}--\r\n".encode()

@@ -43,9 +43,8 @@ def test_g90_g91_m82_m83_g92_state_tracking_and_e_conservation(tmp_path):
     assert text.startswith("G90\nM82\n")
     assert "G1 X10.00000 Y0.00000 Z0.20000 E10.000000" in text
     assert "G91" not in text and "M83" not in text
-    assert "G1 X1.00000 Y0.00000 Z0.00000 E1.000000" in text
-    assert "G92 E0" in text
-    assert "G92 E0" in text
+    assert "G1 X12.00000 Y0.00000 Z0.20000 E1.000000" in text
+    assert "G92 X11.00000 Y0.00000 Z0.20000 E0.000000" in text
     assert result.preview["statistics"]["magnetized_segment_count"] > 0
 
 
@@ -66,10 +65,30 @@ def test_crossing_splits_line_and_conserves_absolute_e(tmp_path):
     src=tmp_path/"in.gcode";out=tmp_path/"out.gcode"
     src.write_text("G90\nM82\nG1 X0 Y0 Z0.2 E0 F600\nG1 X10 Y0 E5 F600\n")
     inject_magnetization(src,field([region(polygon=[[2,-1],[8,-1],[8,1],[2,1]])]),out)
-    moves=[line for line in out.read_text().splitlines() if line.startswith("G1") and "E" in line]
+    moves=[line for line in out.read_text().splitlines() if line.startswith("G1") and "E" in line and "; travel" not in line]
     assert len(moves)==3
-    assert abs(float(re.search(r" E([\d.]+)",moves[-1]).group(1))-5)<1e-6
-    assert abs(float(re.search(r" E([\d.]+)",moves[-1]).group(1))-5)<1e-6
+    emitted_e=[float(re.search(r" E(-?[\d.]+)",line).group(1)) for line in moves]
+    assert emitted_e[-1] == pytest.approx(5, abs=1e-8)
+
+
+def test_both_tools_keep_independent_absolute_extrusion_and_layer_states(tmp_path):
+    src=tmp_path/"tools.gcode";out=tmp_path/"out.gcode"
+    src.write_text("G90\nM82\nG92 E0\nG1 X0 Y0 Z0.2 E0 F600\nG1 X10 Y0 E10\nT1\nG92 E0\nG1 X20 Y0 E0 F600\nG1 X30 Y0 E5\nT0\nG92 E0\nG1 X40 Y0 E0 F600\nG1 X50 Y0 E2\n")
+    data=field([region("T0",1),region("T1",-1,[[22,-1],[28,-1],[28,1],[22,1]])])
+    result=inject_magnetization(src,data,out)
+    text=out.read_text()
+    assert "T1" in text and "MAG_SET POLARITY=+1" in text and "MAG_SET POLARITY=-1" in text
+    emitted={"T0":[],"T1":[]};tool="T0"
+    for line in text.splitlines():
+        if line in emitted: tool=line
+        elif line.startswith("G92") and re.search(r"\bE-?[\d.]+",line): emitted[tool]=[]
+        elif line.startswith("G1") and re.search(r"\bE-?[\d.]+",line) and "; travel" not in line: emitted[tool].append(float(re.search(r"\bE(-?[\d.]+)",line).group(1)))
+    for values in emitted.values():
+        assert all(b-a >= -1e-6 for a,b in zip(values,values[1:])) or len(values)<2
+    assert result.safety_report["passed"]
+    t1_text = text.split("T1\n", 1)[1].split("T0\n", 1)[0]
+    t1_moves = [line for line in t1_text.splitlines() if line.startswith("G1") and "region=" in line and "; travel" not in line]
+    assert float(re.search(r" E([\d.]+)", t1_moves[-1]).group(1)) == pytest.approx(5, abs=1e-8)
 
 
 def test_spatiotemporal_compensation_moves_boundary(tmp_path):
@@ -79,6 +98,19 @@ def test_spatiotemporal_compensation_moves_boundary(tmp_path):
     magnetic_move=next(line for line in out.read_text().splitlines() if line.startswith("G1") and "region=T0_1" in line)
     assert float(re.search(r"X([\d.]+)",magnetic_move).group(1)) >= 6.9
     assert result.preview["compensation"]["spatial_offset_mm"]==1
+
+
+@pytest.mark.parametrize(("spatial","temporal"),[(0,100),(0,-100),(1,0),(-1,0)])
+def test_spatiotemporal_delta_s_and_relative_e_conservation(tmp_path,spatial,temporal):
+    src=tmp_path/"relative.gcode";out=tmp_path/"out.gcode"
+    src.write_text("G90\nM83\nG1 X0 Y0 Z0.2 E0 F600\nG1 X10 Y0 E10 F600\n")
+    result=inject_magnetization(src,field([region()]),out,{"spatial_offset_mm":spatial,"temporal_offset_ms":temporal})
+    lines=[line for line in out.read_text().splitlines() if line.startswith("G1") and re.search(r"\bE-?[\d.]+",line) and "; travel" not in line]
+    values=[float(re.search(r"\bE(-?[\d.]+)",line).group(1)) for line in lines]
+    assert values[-1] == pytest.approx(10, abs=1e-8)
+    expected=spatial+(600/60)*(temporal/1000)
+    first_mag=next(segment for layer in result.preview["layers"] for segment in layer["segments"] if segment["polarity"]==1)
+    assert first_mag["start"][0] == pytest.approx(max(0,2-expected),abs=.02)
 
 
 def test_mag_off_on_travel_toolchange_layer_and_end(tmp_path):
@@ -118,17 +150,50 @@ def test_slicer_builds_required_cli_options_and_supports_t1(tmp_path,monkeypatch
         commands.extend(command);out.write_text("G90\nM82\n")
         return type("Result",(),{"returncode":0,"stdout":"","stderr":""})()
     monkeypatch.setattr("ai4d.slicer.subprocess.run",fake_run)
+    monkeypatch.setattr("ai4d.slicer._slicer_capabilities",lambda _executable:frozenset({"--export-gcode","--output","--layer-height","--nozzle-diameter","--center","--no-use-relative-e-distances","--gcode-comments","--no-use-firmware-retraction","--extruder-clearance-radius","--load"}))
     slice_stl_to_gcode(stl0,stl1,SliceProfile(bed_center_xy_mm=(120,130)),out)
-    assert "--use-relative-e-distances=0" in commands
+    assert "--no-use-relative-e-distances" in commands
+    assert "--gcode-arcs=0" not in commands
+    assert "--gcode-comments" in commands
+    assert "--center" in commands and "--nozzle-diameter" in commands
     assert "120,130" in commands and str(stl1.resolve()) in commands
 
 
 def test_slicer_missing_binary_error(monkeypatch):
     monkeypatch.setattr("ai4d.slicer.os.environ",{})
     monkeypatch.setattr("ai4d.slicer.shutil.which",lambda _name:None)
+    monkeypatch.setattr("ai4d.slicer.Path.is_file",lambda _path:False)
     with pytest.raises(SlicerNotFoundError):
         from ai4d.slicer import find_prusaslicer
         find_prusaslicer()
+
+def test_prusaslicer_command_lookup_order(monkeypatch, tmp_path):
+    from ai4d.slicer import find_prusaslicer
+
+    monkeypatch.setenv("PRUSASLICER_BIN", "custom-prusaslicer")
+    monkeypatch.setattr("ai4d.slicer.shutil.which", lambda name: {"custom-prusaslicer": "/opt/custom", "prusa-slicer": "/usr/bin/prusa-slicer", "prusaslicer": "/opt/prusaslicer", "prusa-slicer-console": "/opt/console"}.get(name))
+    assert find_prusaslicer() == "/opt/custom"
+    monkeypatch.delenv("PRUSASLICER_BIN")
+    assert find_prusaslicer() == "/usr/bin/prusa-slicer"
+    monkeypatch.setattr("ai4d.slicer.shutil.which", lambda name: {"prusaslicer": "/opt/prusaslicer", "prusa-slicer-console": "/opt/console"}.get(name))
+    assert find_prusaslicer() == "/opt/prusaslicer"
+    monkeypatch.setattr("ai4d.slicer.shutil.which", lambda name: "/opt/console" if name == "prusa-slicer-console" else None)
+    assert find_prusaslicer() == "/opt/console"
+
+
+def test_arc_option_is_added_only_when_detected(monkeypatch, tmp_path):
+    stl=tmp_path/"model.stl";stl.write_text("solid model\nendsolid model\n")
+    out=tmp_path/"out.gcode";commands=[]
+    monkeypatch.setattr("ai4d.slicer.find_prusaslicer",lambda:"slicer")
+    monkeypatch.setattr("ai4d.slicer.subprocess.run",lambda command,**_kwargs:(commands.extend(command),out.write_text("G90\n"),type("Result",(),{"returncode":0,"stdout":"","stderr":""})())[2])
+    common={"--export-gcode","--output","--layer-height","--nozzle-diameter","--center","--no-use-relative-e-distances","--gcode-comments","--no-use-firmware-retraction"}
+    monkeypatch.setattr("ai4d.slicer._slicer_capabilities",lambda _exe:frozenset(common))
+    slice_stl_to_gcode(stl,None,SliceProfile(),out)
+    assert not any(arg.startswith("--gcode-arcs") or arg.startswith("--arc-fitting") for arg in commands)
+    commands.clear()
+    monkeypatch.setattr("ai4d.slicer._slicer_capabilities",lambda _exe:frozenset(common|{"--gcode-arcs"}))
+    slice_stl_to_gcode(stl,None,SliceProfile(),out)
+    assert "--gcode-arcs=0" in commands
 
 
 @pytest.fixture
@@ -170,8 +235,9 @@ def test_dispatch_upload_and_start_only_after_gate_passes(api_server,monkeypatch
     asset=tmp_path/"runs"/"safe_job";asset.mkdir(parents=True)
     (asset/"planar_design.json").write_text(json.dumps({"semantic":{"name":"safe"}}))
     (asset/"preview_regions.json").write_text(json.dumps({"regions":[]}))
-    (asset/"slice_inject.json").write_text(json.dumps({"safety_report":{"passed":True}}))
     (asset/"magnetized.gcode").write_text("G90\nM82\nMAG_OFF\n")
+    import hashlib
+    (asset/"slice_inject.json").write_text(json.dumps({"safety_report":{"passed":True},"gcode_sha256":hashlib.sha256((asset/"magnetized.gcode").read_bytes()).hexdigest()}))
     calls=[]
     monkeypatch.setattr(app,"_moonraker_base_url",lambda:"http://moonraker.local")
     monkeypatch.setattr(app,"_validate_http_url",lambda value,_label:value)

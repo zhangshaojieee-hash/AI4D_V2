@@ -4,6 +4,8 @@ import os
 import math
 import shutil
 import subprocess
+import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,6 +22,7 @@ class SliceProfile:
     printer_profile: str = ""
     filament_profile: str = ""
     print_profile: str = ""
+    idex: bool = False
 
 
 @dataclass(frozen=True)
@@ -30,13 +33,38 @@ class SliceResult:
     stderr: str = ""
 
 
+_CAPABILITIES: dict[str, frozenset[str]] = {}
+_CAPABILITIES_LOCK = threading.Lock()
+
+
+def _slicer_capabilities(executable: str) -> frozenset[str]:
+    key = str(Path(executable).resolve())
+    with _CAPABILITIES_LOCK:
+        cached = _CAPABILITIES.get(key)
+    if cached is not None:
+        return cached
+    outputs = []
+    for argument in ("--help", "--help-fff"):
+        result = subprocess.run([executable, argument], check=False, capture_output=True, text=True)
+        outputs.append((result.stdout or "") + "\n" + (result.stderr or ""))
+    capabilities = frozenset(re.findall(r"(?<![\w-])(--[a-z][a-z0-9-]*)", "\n".join(outputs), re.I))
+    with _CAPABILITIES_LOCK:
+        _CAPABILITIES[key] = capabilities
+    return capabilities
+
+
 def find_prusaslicer() -> str:
     configured = os.environ.get("PRUSASLICER_BIN")
     candidates = [configured] if configured else []
-    candidates.extend(("prusa-slicer", "PrusaSlicer-console", "PrusaSlicer"))
+    candidates.extend(("prusa-slicer", "prusaslicer", "prusa-slicer-console", "PrusaSlicer-console", "PrusaSlicer"))
     for candidate in candidates:
-        if candidate and (Path(candidate).is_file() or shutil.which(candidate)):
-            return str(Path(candidate).expanduser()) if Path(candidate).is_file() else str(shutil.which(candidate))
+        if candidate:
+            expanded = Path(candidate).expanduser()
+            if expanded.is_file():
+                return str(expanded.resolve())
+            found = shutil.which(candidate)
+            if found:
+                return found
     common = ("/usr/bin/prusa-slicer", "/usr/local/bin/prusa-slicer", "/opt/PrusaSlicer/prusa-slicer")
     for candidate in common:
         if Path(candidate).is_file():
@@ -71,8 +99,26 @@ def slice_stl_to_gcode(
         raise FileNotFoundError(f"T1 STL 不存在：{stl_t1}")
     output_gcode.parent.mkdir(parents=True, exist_ok=True)
     x, y = profile.bed_center_xy_mm
-    command = [executable, "--export-gcode", "--output", str(output_gcode), "--layer-height", str(profile.layer_height_mm), "--nozzle-diameter", str(profile.nozzle_diameter_mm), "--center", f"{x},{y}", "--use-relative-e-distances=0"]
+    nozzle_option = f"{profile.nozzle_diameter_mm},{profile.nozzle_diameter_mm}" if stl_t1 else str(profile.nozzle_diameter_mm)
+    capabilities = _slicer_capabilities(executable)
+    command = [executable, "--export-gcode", "--output", str(output_gcode), "--layer-height", str(profile.layer_height_mm), "--nozzle-diameter", nozzle_option, "--center", f"{x},{y}"]
+    for option, enabled in (("--use-relative-e-distances", False), ("--gcode-comments", True), ("--use-firmware-retraction", False)):
+        if enabled and option in capabilities:
+            command.append(option)
+        elif not enabled and f"--no-{option[2:]}" in capabilities:
+            command.append(f"--no-{option[2:]}")
+    if "--gcode-arcs" in capabilities:
+        command.append("--gcode-arcs=0")
+    elif "--arc-fitting" in capabilities:
+        command.append("--arc-fitting=0")
+    if profile.idex and stl_t1:
+        if "--complete-objects" in capabilities:
+            command.append("--no-complete-objects" if "--no-complete-objects" in capabilities else "--complete-objects")
+        if "--extruder-clearance-radius" in capabilities:
+            command.extend(("--extruder-clearance-radius", "0"))
     if profile.printer_profile:
+        if "--load" not in capabilities:
+            raise RuntimeError("当前 PrusaSlicer 不支持 --load，无法加载 printer profile")
         command.extend(("--load", profile.printer_profile))
     if profile.filament_profile:
         command.extend(("--load", profile.filament_profile))
@@ -82,6 +128,10 @@ def slice_stl_to_gcode(
         command.extend((str(stl_t0), str(stl_t1)))
     else:
         command.append(str(stl_t0))
+    supplied_options = {argument.split("=", 1)[0] for argument in command[1:] if argument.startswith("--")}
+    unsupported = supplied_options - capabilities
+    if unsupported:
+        raise RuntimeError(f"当前 PrusaSlicer 不支持 CLI 参数：{', '.join(sorted(unsupported))}")
     completed = subprocess.run(command, check=False, capture_output=True, text=True)
     if completed.returncode:
         raise RuntimeError(f"PrusaSlicer 切片失败（退出码 {completed.returncode}）：{completed.stderr[-2000:]}")

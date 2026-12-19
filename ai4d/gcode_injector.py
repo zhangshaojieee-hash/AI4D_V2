@@ -73,7 +73,7 @@ def _point_at(a: tuple[float, ...], b: tuple[float, ...], t: float) -> tuple[flo
 
 def _state_at(mid: Point, z: float, extruder: str, layer: int, regions: list[dict[str, Any]]) -> dict[str, Any] | None:
     for region in regions:
-        if region.get("extruder") != extruder or int(region.get("polarity", 0)) == 0:
+        if region.get("extruder") != extruder:
             continue
         if z < float(region.get("z_min_mm", 0)) - 1e-6 or z > float(region.get("z_max_mm", 1e9)) + 1e-6:
             continue
@@ -114,14 +114,15 @@ def _split_move(move: _Move, regions: list[dict[str, Any]], offset_mm: float) ->
                     for boundary in part.boundary.geoms if hasattr(part.boundary, "geoms") else [part.boundary]:
                         for coordinate in boundary.coords:
                             boundaries.append(max(0.0, min(1.0, line.project(Point(coordinate)) / length)))
-    lead_mm = float(offset_mm) + (0.1 if offset_mm > 0 else 0.0)
+    lead_mm = float(offset_mm)
     shifted = {max(0.0, min(1.0, t - lead_mm / length)) for t in boundaries}
     ordered = sorted({0.0, 1.0, *shifted})
     result = []
     for ta, tb in zip(ordered, ordered[1:]):
         if tb - ta <= 1e-10:
             continue
-        start, end = _point_at(move.start, move.end, ta), _point_at(move.start, move.end, tb)
+        start = (*_point_at(move.start[:3], move.end[:3], ta), move.start[3] + (move.end[3] - move.start[3]) * ta)
+        end = (*_point_at(move.start[:3], move.end[:3], tb), move.start[3] + (move.end[3] - move.start[3]) * tb)
         mid = line.interpolate((ta + tb) * 0.5, normalized=True)
         sample_t = max(0.0, min(1.0, (ta + tb) * 0.5 + lead_mm / length))
         region = _state_at(line.interpolate(sample_t, normalized=True), (start[2] + end[2]) * 0.5, move.extruder, move.layer, regions)
@@ -151,19 +152,12 @@ def _safety(moves: list[_Move], field: dict[str, Any], macros: list[str]) -> dic
         violations.append(f"磁化脉宽 {max_pulse} ms 超过限值 {limits.get('max_pulse_ms')} ms")
     pulses = []
     t = 0.0
-    active = False
     for move in moves:
         distance = math.dist(move.start[:3], move.end[:3])
         duration = distance / max(move.feed, 1e-9) * 60.0
         if move.polarity:
             pulse = move.pulse_ms / 1000.0
-            if active and pulses and pulses[-1][2] == move.polarity:
-                pulses[-1][1] = max(pulses[-1][1], t + pulse)
-            else:
-                pulses.append([t, t + pulse, move.polarity])
-            active = True
-        else:
-            active = False
+            pulses.append([t, t + pulse, move.polarity])
         t += duration
     peak = 0.0
     candidates = {0.0}
@@ -197,7 +191,7 @@ def inject_magnetization(
         local_region = dict(region, _polygon=_model_polygon(region["polygon_xy_mm"], mag_field))
         local_region["_effective_polygon"] = local_region["_polygon"]
         regions.append(local_region)
-    x = y = z = e = f = 0.0
+    x = y = z = f = 0.0
     e_offsets = {"T0": 0.0, "T1": 0.0}
     tool_e = {"T0": 0.0, "T1": 0.0}
     abs_xyz = True
@@ -208,14 +202,20 @@ def inject_magnetization(
     moves: list[_Move] = []
     rendered: list[str] = []
     active_state = None
+    emitted_e = {"T0": 0.0, "T1": 0.0}
     for raw in source:
         line = raw.split(";", 1)[0].strip()
         comment = raw.partition(";")[2].strip().upper()
-        if "LAYER_CHANGE" in comment or (comment.startswith("LAYER:") and layer == 0):
+        if "LAYER_CHANGE" in comment or comment.startswith("LAYER:"):
             if active_state:
                 rendered.append("MAG_OFF")
                 active_state = None
-            if "LAYER_CHANGE" in comment or layer == 0:
+            if comment.startswith("LAYER:"):
+                try:
+                    layer = int(comment.split(":", 1)[1].strip()) + 1
+                except ValueError as exc:
+                    raise ValueError(f"无效的切片层标记：{raw}") from exc
+            else:
                 layer += 1
             saw_layer_marker = True
             rendered.append(raw)
@@ -232,10 +232,11 @@ def inject_magnetization(
             values = {m.group(1).upper(): float(m.group(2)) for m in re.finditer(r"([XYZEF])\s*(-?\d+(?:\.\d+)?)", line, re.I)}
             x, y, z = values.get("X", x), values.get("Y", y), values.get("Z", z)
             if "E" in values:
-                e_offsets[extruder] = tool_e[extruder] - values["E"]
                 tool_e[extruder] = values["E"]
-                e = values["E"]
-            rendered.append(raw)
+                emitted_e[extruder] = values["E"]
+                e_offsets[extruder] = 0.0
+            output_values = {"X": x, "Y": y, "Z": z, "E": tool_e[extruder] if "E" in values else emitted_e[extruder]}
+            rendered.append("G92 " + " ".join(f"{axis}{value:.6f}" if axis == "E" else f"{axis}{value:.5f}" for axis, value in output_values.items()))
             continue
         if code in {"T0", "T1"}:
             if active_state:
@@ -257,13 +258,16 @@ def inject_magnetization(
             de = ne - current_e
             if not saw_layer_marker and "Z" in values and nz > z + 1e-6:
                 layer += 1
-            move = _Move((x, y, z, current_e), (nx, ny, nz, ne), nf or f or 1200, extruder, layer, raw, code == "G1" and de > 1e-8)
+            feed = nf or f or 1200
+            move = _Move((x, y, z, current_e), (nx, ny, nz, ne), feed, extruder, layer, raw, code == "G1" and de > 1e-8)
             if code == "G0" or de <= 0:
                 if active_state:
                     rendered.append("MAG_OFF")
                     active_state = None
-            temporal_distance = move.feed / 60 * (temporal_ms / 1000) if move.extrusion else 0.0
-            parts = _split_move(move, regions, offset + temporal_distance) if move.extrusion else [move]
+                if nf and not math.isfinite(nf):
+                    raise ValueError("G-code 进给速度必须为有限数值")
+            delta_s = offset + (feed / 60.0) * (temporal_ms / 1000.0)
+            parts = _split_move(move, regions, delta_s) if move.extrusion else [move]
             for part in parts:
                 moves.append(part)
                 state = (part.extruder, part.polarity, part.intensity, part.pulse_ms) if part.polarity else None
@@ -274,23 +278,19 @@ def inject_magnetization(
                         rendered.append(f"MAG_SET POLARITY={part.polarity:+d} LEVEL={part.intensity:.3f} PULSE_MS={part.pulse_ms}")
                     active_state = state
                 if part.extrusion:
-                    e0 = current_out_e + (part.start[3] - move.start[3])
-                    e1 = current_out_e + (part.end[3] - move.start[3])
-                    if not abs_xyz:
-                        dx, dy, dz = part.end[0] - part.start[0], part.end[1] - part.start[1], part.end[2] - part.start[2]
-                        px, py, pz = dx, dy, dz
-                    else:
-                        px, py, pz = part.end[:3]
-                    if abs_e:
-                        rendered.append(f"G1 X{px:.5f} Y{py:.5f} Z{pz:.5f} E{e1:.6f} F{part.feed:.1f} ; region={part.region_id or 'unmagnetized'}")
-                    else:
-                        rendered.append(f"G1 X{px:.5f} Y{py:.5f} Z{pz:.5f} E{e1 - e0:.6f} F{part.feed:.1f} ; region={part.region_id or 'unmagnetized'}")
+                    ratio = (part.end[3] - move.start[3]) / de if de else 0.0
+                    e1 = current_out_e + de * ratio
+                    if part is parts[-1]:
+                        e1 = next_out_e
+                    px, py, pz = part.end[:3]
+                    rendered.append(f"G1 X{px:.5f} Y{py:.5f} Z{pz:.5f} E{e1:.6f} F{part.feed:.1f} ; region={part.region_id or 'unmagnetized'}")
+                    emitted_e[extruder] = e1
                 else:
-                    rendered.append(f"G1 X{part.end[0]:.5f} Y{part.end[1]:.5f} Z{part.end[2]:.5f} F{part.feed:.1f} ; travel")
+                    line_e = f" E{next_out_e:.6f}" if "E" in values and (de < 0 or (abs(de) <= 1e-8 and current_e == 0 and current_out_e == 0)) else ""
+                    rendered.append(f"G1 X{part.end[0]:.5f} Y{part.end[1]:.5f} Z{part.end[2]:.5f}{line_e} F{part.feed:.1f} ; {'retract' if de < 0 else 'travel'}")
             x, y, z, f = nx, ny, nz, nf or f
             tool_e[extruder] = ne
             e_offsets[extruder] = next_out_e - ne
-            e = ne
             continue
         if code in {"M2", "M30", "END_PRINT"} and active_state:
             rendered.append("MAG_OFF")
@@ -299,9 +299,12 @@ def inject_magnetization(
     if active_state:
         rendered.append("MAG_OFF")
         active_state = None
+    had_magnetization = any(move.polarity for move in moves)
     rendered = [line for line in rendered if line.strip().upper() not in {"G90", "G91", "M82", "M83"}]
     rendered.insert(0, "G90")
     rendered.insert(1, "M82")
+    if had_magnetization and rendered[-1].strip().upper() != "MAG_OFF":
+        rendered.append("MAG_OFF")
     if any(move.polarity for move in moves) and rendered:
         end_index = next((idx for idx, line in enumerate(rendered) if line.strip().upper() in {"M2", "M30", "END_PRINT"}), None)
         if end_index is not None and (end_index == 0 or rendered[end_index - 1].strip().upper() != "MAG_OFF"):

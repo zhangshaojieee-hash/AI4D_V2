@@ -299,7 +299,7 @@ def compile_planar_design(design: dict[str, Any], output_dir: Path, *, update_ex
         coords = _polygon_coordinates(polygon)
         preview_regions["regions"].append({"id": region["id"], "source_id": region["id"].split("_mirror_")[0], "role": region["role"], "polygon_xy_mm": coords, "z_base_mm": z_base, "thickness_mm": thickness, "extruder": region["extruder"], "polarity": int(mag["polarity"]), "intensity": float(mag["intensity"]), "pulse_ms": int(mag["pulse_ms"]), "active_layers": mag.get("active_layers", "all")})
         groups.setdefault((region["extruder"], z_base, thickness), []).append((region, polygon))
-        if mag["polarity"] != 0:
+        if int(mag["polarity"]) in (-1, 1):
             magnet_regions.append({"id": region["id"], "extruder": region["extruder"], "polygon_xy_mm": coords, "z_min_mm": z_base, "z_max_mm": z_base+thickness, "polarity": int(mag["polarity"]), "intensity": float(mag["intensity"]), "pulse_ms": int(mag["pulse_ms"]), "active_layers": mag.get("active_layers", "all")})
     for extruder in ("T0", "T1"):
         meshes = []

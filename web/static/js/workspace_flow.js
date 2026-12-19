@@ -10,6 +10,10 @@ function updateSourceCard(){
     ? `<strong>当前输入来源</strong><span>来源：${modeNames[artifact.mode]} · ${artifact.title||artifact.runId||artifact.jobId}</span><small>${artifact.footprintMm?`尺寸 ${artifact.footprintMm.join(' × ')} mm · `:''}${artifact.regionCount?`${artifact.regionCount} 个区域`:''}</small>`
     : `<strong>当前输入来源</strong><span>来源：${modeNames[state.activeMode]}</span><small>${state.activeMode==='planar'?'请先在 01 生成并确认扁平化模型。':'请在 01 加载通用 3D 任务并选择包含结构文件的历史记录。'}</small>`;
   if(button)button.disabled=!artifact?.ready;
+  const height=$('#slice-layer-height'),nozzle=$('#slice-nozzle'),bedX=$('#bed-center-x'),bedY=$('#bed-center-y');
+  const print=state.planarDesign?.print_constraints;
+  if(artifact?.mode==='planar'&&print){if(height)height.value=print.layer_height_mm;if(nozzle)nozzle.value=print.nozzle_mm;if(bedX)bedX.value=print.bed_center_xy_mm?.[0]??150;if(bedY)bedY.value=print.bed_center_xy_mm?.[1]??150}
+  if(card){const strong=document.createElement('strong'),name=document.createElement('span'),detail=document.createElement('small');strong.textContent='当前输入来源';name.textContent=artifact?.ready?`来源：${modeNames[artifact.mode]} · ${artifact.title||artifact.runId||artifact.jobId}`:`来源：${modeNames[state.activeMode]}`;detail.textContent=artifact?.ready?`${artifact.footprintMm?`尺寸 ${artifact.footprintMm.join(' × ')} mm · `:''}${artifact.regionCount?`${artifact.regionCount} 个区域`:''}`:state.activeMode==='planar'?'请先在 01 生成并确认扁平化模型。':'请在 01 加载通用 3D 模型。';card.replaceChildren(strong,name,detail)}
 }
 function setModeView(){
   document.querySelectorAll('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode===(state.activeMode==='planar'?'bio':'general')));
